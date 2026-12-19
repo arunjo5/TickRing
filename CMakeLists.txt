@@ -1,0 +1,26 @@
+cmake_minimum_required(VERSION 3.20)
+project(feed_handler LANGUAGES CXX)
+
+set(CMAKE_CXX_EXTENSIONS OFF)
+add_library(itch INTERFACE)
+target_compile_features(itch INTERFACE cxx_std_20)
+target_include_directories(itch INTERFACE include)
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_compile_options(-Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+endif()
+
+add_executable(itch-verify src/verify.cpp)
+target_link_libraries(itch-verify PRIVATE itch)
+
+include(CTest)
+if(BUILD_TESTING)
+    foreach(test IN ITEMS wire bounds)
+        add_executable(${test}_test tests/${test}_test.cpp)
+        target_include_directories(${test}_test PRIVATE src)
+        target_link_libraries(${test}_test PRIVATE itch)
+        add_test(NAME ${test} COMMAND ${test}_test)
+    endforeach()
+
+    add_test(NAME day COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/day_test.sh $<TARGET_FILE:itch-verify>)
+endif()

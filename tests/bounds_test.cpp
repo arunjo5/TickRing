@@ -1,0 +1,67 @@
+#include "itch/decode.hpp"
+#include "round_trip.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdlib>
+#include <iostream>
+#include <span>
+
+namespace {
+
+// Table of exact Nasdaq wire lengths, calculated independently of sizeof.
+constexpr std::array<unsigned, 256> sizes = [] {
+    std::array<unsigned, 256> s{};
+    s['S'] = 12; s['R'] = 39; s['H'] = 25; s['Y'] = 20; s['L'] = 26;
+    s['V'] = 35; s['W'] = 12; s['K'] = 28; s['J'] = 35; s['h'] = 21;
+    s['A'] = 36; s['F'] = 40; s['E'] = 31; s['C'] = 36; s['X'] = 23;
+    s['D'] = 19; s['U'] = 35; s['P'] = 44; s['Q'] = 40; s['B'] = 19;
+    s['I'] = 50; s['N'] = 20; s['O'] = 48;
+    return s;
+}();
+
+void check(unsigned type, std::span<std::byte> payload) {
+    using itch::Error;
+    Error expected = Error::none;
+    if (payload.empty()) {
+        expected = Error::empty_message;
+    } else {
+        payload.front() = static_cast<std::byte>(type);
+        if (sizes[type] == 0) expected = Error::unknown_type;
+        else if (sizes[type] != payload.size()) expected = Error::wrong_length;
+    }
+
+    int calls = 0;
+    bool matches = true;
+    const auto result = itch::decode(payload, [&](auto message) {
+        ++calls;
+        matches = audit::matches_wire(message, payload);
+        // A verifier that silently discards high timestamp bits would pass
+        // an exact round trip even if the decoder set bits outside the field.
+        message.header.timestamp_ns |= 1ULL << 48;
+        matches &= !audit::matches_wire(message, payload);
+        message.header.timestamp_ns &= (1ULL << 48) - 1;
+        payload.back() ^= std::byte{1};
+        matches &= !audit::matches_wire(message, payload);
+    });
+    if (result != expected || calls != (expected == Error::none ? 1 : 0) || !matches) {
+        std::cerr << "failed type byte " << type << ", length " << payload.size() << '\n';
+        std::exit(EXIT_FAILURE);
+    }
+}
+
+}  // namespace
+
+int main() {
+    // Place every payload at the end of the allocation to expose overreads to ASan.
+    std::array<std::byte, 65535> storage;
+    for (std::size_t i = 0; i < storage.size(); ++i) storage[i] = static_cast<std::byte>(i);
+    auto bytes = std::span{storage};
+    check(0, bytes.last(0));
+    for (unsigned type = 0; type < sizes.size(); ++type) {
+        for (std::size_t length = 1; length <= 51; ++length) {
+            check(type, bytes.last(length));
+        }
+        check(type, bytes);
+    }
+}
