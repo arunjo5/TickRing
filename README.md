@@ -1,22 +1,24 @@
-# Nasdaq feed handler
+# TickRing
 
-A C++20 market data receiver for comparing tuned UDP sockets with AF_XDP. The first stage implements the shared [TotalView-ITCH 5.0](https://nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/NQTVITCHspecification.pdf) decoder and an offline verifier. Network replay and latency measurements come later.
+TickRing is a C++20 Nasdaq market data feed handler. The goal is to compare tuned UDP sockets with AF_XDP on the same NIC. The shared [ITCH 5.0 decoder](include/itch/decode.hpp) and [MoldUDP64 replay sender](src/replay.cpp) are working. The current receiver checks replay correctness. The two low-latency receive paths and bare-metal benchmarks come later.
 
-## Verified on a full trading day
+## Full-day check
 
-On [Nasdaq's December 30, 2019 sample](https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/), **268,744,780 messages** decoded and re-encoded byte for byte. The file contained 18 message types. Separate tests check every field of all 23 types in the specification. See [per-type counts](results/12302019.txt) and [design and validation](DESIGN.md).
+[December 30, 2019](https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/) contained **268,744,780 messages** across 18 types. Each decoded message re-encoded byte for byte. Handwritten tests cover all 23 types in the [specification](https://nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/NQTVITCHspecification.pdf).
 
-## Reproduce on Linux
+The same day crossed an isolated Linux virtual Ethernet link in **5,746,639 multicast data packets**. The checker reproduced the original 8,251,407,909 bytes with zero gaps, duplicates or malformed packets. A second run exercised the market close at the original exchange pace. See [per-type counts](results/12302019.txt) and [method and limitations](DESIGN.md).
 
-Install a C++20 compiler, CMake 3.20+, Ninja, Bash, curl, gzip, coreutils and diffutils. From the project root run
+## Run on Linux
+
+Use GCC 13 or Clang 18, CMake 3.20+, Ninja, Python 3, Bash, curl, gzip, coreutils and diffutils. The network test uses iproute2 and sudo for two temporary network namespaces. Allow 12 GB of free disk space for the compressed sample and temporary uncompressed file.
 
 ```sh
-./scripts/verify-day.sh
+./scripts/verify-day.sh --network
 ```
 
-This builds the verifier, runs the tests, downloads the 3.52 GB compressed sample to `data/` if absent, verifies its SHA-256, and compares the decoded totals with the saved result. Decompression streams through a pipe.
+The script builds, runs the tests, downloads and verifies the pinned sample, then runs both replays. It saves sender and checker output in `build/network-{day,close}.txt`. Append `--gso` to try Linux UDP segmentation on eligible bursts. Omit both flags for offline verification only.
 
-For just the tests, with no data download, run
+For tests without the download, run
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release

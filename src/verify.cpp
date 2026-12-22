@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <iostream>
 #include <span>
 #include <string_view>
@@ -66,27 +67,37 @@ int main(int argc, char**) {
     }
 
     Day day;
-    // A historical file has a two-byte big-endian length before each payload.
-    // Keep this framing out of the decoder so network receivers can reuse it.
-    std::array<std::byte, 65535> buffer;
+    // Read whole batches and borrow payloads directly from the buffer. Even
+    // the largest two-byte length plus its prefix fits with room to refill.
+    std::array<std::byte, 128 * 1024> buffer;
+    std::size_t kept = 0;
     for (;;) {
-        unsigned char prefix[2];
-        const auto count = std::fread(prefix, 1, sizeof(prefix), stdin);
+        const auto count = std::fread(buffer.data() + kept, 1, buffer.size() - kept, stdin);
+        std::span<const std::byte> rest{buffer.data(), kept + count};
+        while (rest.size() >= 2) {
+            const auto size = 256 * std::to_integer<std::size_t>(rest[0])
+                            + std::to_integer<std::size_t>(rest[1]);
+            if (rest.size() < 2 + size) break;
+            const auto payload = rest.subspan(2, size);
+            if (const auto issue = day.check(payload); !issue.empty()) {
+                std::cerr << "length " << size;
+                if (size > 0) std::cerr << ", type byte " << std::to_integer<unsigned>(payload[0]);
+                std::cerr << ", ";
+                return day.fail(issue);
+            }
+            ++day.records;
+            day.offset += 2 + size;
+            rest = rest.subspan(2 + size);
+        }
         if (std::ferror(stdin)) return day.fail("input error");
-        if (count == 0) break;
-        if (count != sizeof(prefix)) return day.fail("truncated length prefix");
-        const std::size_t size = std::size_t{prefix[0]} * 256 + prefix[1];
-        if (std::fread(buffer.data(), 1, size, stdin) != size) {
-            return day.fail(std::ferror(stdin) ? "input error" : "truncated ITCH payload");
+        if (std::feof(stdin)) {
+            if (rest.size() == 1) return day.fail("truncated length prefix");
+            if (!rest.empty()) return day.fail("truncated ITCH payload");
+            break;
         }
-        if (const auto issue = day.check({buffer.data(), size}); !issue.empty()) {
-            std::cerr << "length " << size;
-            if (size > 0) std::cerr << ", type byte " << std::to_integer<unsigned>(buffer[0]);
-            std::cerr << ", ";
-            return day.fail(issue);
-        }
-        ++day.records;
-        day.offset += sizeof(prefix) + size;
+        // Only the final record can straddle a read, including its prefix.
+        kept = rest.size();
+        if (kept) std::memmove(buffer.data(), rest.data(), kept);
     }
 
     if (day.next_event != events.size()) return day.fail("incomplete system event sequence");

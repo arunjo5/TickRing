@@ -59,6 +59,10 @@ int main() {
     auto bytes = std::span{storage};
     check(0, bytes.last(0));
     for (unsigned type = 0; type < sizes.size(); ++type) {
+        if (itch::wire_size(static_cast<std::byte>(type)) != sizes[type]) {
+            std::cerr << "unexpected replay length for type " << type << '\n';
+            return EXIT_FAILURE;
+        }
         for (std::size_t length = 1; length <= 51; ++length) {
             check(type, bytes.last(length));
         }

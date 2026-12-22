@@ -1,0 +1,144 @@
+#pragma once
+
+#include "plan.hpp"
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <charconv>
+#include <string_view>
+#include <system_error>
+
+namespace replay {
+
+inline int checked(int rc, const char* operation) {
+    if (rc < 0) throw std::system_error(errno, std::generic_category(), operation);
+    return rc;
+}
+
+struct Fd {
+    explicit Fd(int fd) : value(fd) {}
+    Fd(const Fd&) = delete;
+    Fd& operator=(const Fd&) = delete;
+    ~Fd() { ::close(value); }
+    const int value;
+};
+
+class File {
+public:
+    explicit File(const char* path) {
+        const Fd file(checked(::open(path, O_RDONLY | O_CLOEXEC), path));
+        struct stat info{};
+        checked(::fstat(file.value, &info), "fstat");
+        if (!S_ISREG(info.st_mode) || info.st_size <= 0) {
+            throw std::runtime_error("provide a nonempty, uncompressed regular file");
+        }
+        const auto size = static_cast<std::size_t>(info.st_size);
+        void* data = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, file.value, 0);
+        if (data == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "mmap");
+        bytes_ = {static_cast<std::byte*>(data), size};
+    }
+
+    File(const File&) = delete;
+    File& operator=(const File&) = delete;
+    ~File() { ::munmap(bytes_.data(), bytes_.size()); }
+    Bytes bytes() const { return bytes_; }
+
+private:
+    std::span<std::byte> bytes_;
+};
+
+inline in_addr ipv4(const char* ip) {
+    in_addr address{};
+    if (::inet_pton(AF_INET, ip, &address) != 1) {
+        throw std::runtime_error(std::string("invalid IPv4 address: ") + ip);
+    }
+    return address;
+}
+
+template <class T>
+T number(std::string_view text, T low, T high) {
+    T value{};
+    const auto end = text.data() + text.size();
+    const auto [last, error] = std::from_chars(text.data(), end, value);
+    if (error != std::errc{} || last != end || !(value >= low && value <= high)) {
+        throw std::runtime_error("invalid number: " + std::string(text));
+    }
+    return value;
+}
+
+inline constexpr unsigned max_batch = 64;
+inline constexpr std::size_t mtu_payload = 1472;  // 1500 - IPv4 - UDP.
+
+struct Options {
+    const char* file;
+    sockaddr_in endpoint{};
+    in_addr interface{};
+    mold::Session session{'T','I','C','K','R','I','N','G','0','1'};
+    std::uint64_t limit = 0;
+    std::size_t payload = mtu_payload;
+    unsigned batch = 32;
+    bool gso = false;
+    Pacing pacing{};
+    int timeout_ms = 30000;
+
+    bool multicast() const { return IN_MULTICAST(ntohl(endpoint.sin_addr.s_addr)); }
+};
+
+inline Options options(int argc, char** argv, bool sender) {
+    if (argc < 4) {
+        throw std::runtime_error(std::string("usage: ") + argv[0] +
+            " FILE IPV4 PORT [--interface LOCAL_IPV4] [--session TEN_CHARS] [--limit MESSAGES]" +
+            (sender ? " [--speed FACTOR | --rate MSG_PER_SEC | --max] [--batch 1..64] [--payload 34..1472] [--gso]"
+                    : " [--timeout-ms MS]"));
+    }
+    Options o{argv[1]};
+    o.endpoint.sin_family = AF_INET;
+    o.endpoint.sin_addr = ipv4(argv[2]);
+    o.endpoint.sin_port = htons(number<std::uint16_t>(argv[3], sender ? 1 : 0, 65535));
+    bool paced = false;
+    for (int i = 4; i < argc; ++i) {
+        const std::string_view key = argv[i];
+        auto arg = [&] {
+            if (++i == argc) throw std::runtime_error("missing value for " + std::string(key));
+            return argv[i];
+        };
+        if (key == "--limit") {
+            o.limit = number<std::uint64_t>(arg(), 1, UINT64_MAX);
+        } else if (key == "--interface" && o.multicast()) {
+            o.interface = ipv4(arg());
+        } else if (key == "--session") {
+            const std::string_view value = arg();
+            if (value.size() != o.session.size() ||
+                !std::all_of(value.begin(), value.end(), [](char c) { return c >= 32 && c <= 126; })) {
+                throw std::runtime_error("session must contain exactly 10 printable ASCII characters");
+            }
+            std::copy(value.begin(), value.end(), o.session.begin());
+        } else if (!sender && key == "--timeout-ms") {
+            o.timeout_ms = number<int>(arg(), 1, INT32_MAX);
+        } else if (sender && key == "--payload") {
+            o.payload = number<std::size_t>(arg(), 34, mtu_payload);
+        } else if (sender && key == "--batch") {
+            o.batch = number<unsigned>(arg(), 1, max_batch);
+        } else if (sender && key == "--gso") {
+            o.gso = true;
+        } else if (sender && (key == "--max" || key == "--speed" || key == "--rate")) {
+            if (paced) throw std::runtime_error("choose one pacing mode");
+            paced = true;
+            if (key == "--max") o.pacing = {Mode::unlimited, 0};
+            else if (key == "--rate") o.pacing = {Mode::fixed_rate, number<double>(arg(), 1, 1e9)};
+            else o.pacing = {Mode::exchange_time, number<double>(arg(), 0.001, 1e9)};
+        } else {
+            throw std::runtime_error("unsupported option for this endpoint: " + std::string(key));
+        }
+    }
+    return o;
+}
+
+}  // namespace replay

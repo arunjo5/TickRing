@@ -26,6 +26,20 @@ result=$(events O S Q M E C | "$verify")
 # ITCH permits order deletes after End of System Hours, up to End of Messages.
 result=$({ events O S Q M E; printf '\x00\x13D%018d' 1; events C; } | "$verify")
 [[ "$result" == $'messages 7\nfile_bytes 105\nsystem_events OSQMEC\nD 1\nS 6' ]]
+
+# At the 128 KiB boundary split either the next event's two-byte length
+# (14 + 6239 * 21 + 38 = 131071) or the preceding Add Order's payload.
+bulk_day() {
+    events O
+    printf '\x00\x13D%018d' "$@"
+    printf '\x00\x24A%035d' 1
+    events S Q M E C
+}
+result=$(bulk_day {1..6239} | "$verify")
+[[ "$result" == $'messages 6246\nfile_bytes 131141\nsystem_events OSQMEC\nA 1\nD 6239\nS 6' ]]
+result=$(bulk_day {1..6240} | "$verify")
+[[ "$result" == $'messages 6247\nfile_bytes 131162\nsystem_events OSQMEC\nA 1\nD 6240\nS 6' ]]
+
 reject 'incomplete system event sequence' </dev/null
 events O S Q M E | reject 'record 6, byte 70: incomplete system event sequence'
 events S O Q M E C | reject 'unexpected system event'
