@@ -155,3 +155,71 @@ sudo env TX_CPU=2 RX_CPU=3 ./scripts/replay-netns.sh build/close.itch --speed 1 
 ```
 
 **Remaining constraint.** In separate closing-burst sender profiles (`perf record -e cpu-clock -F 997`), the leading kernel symbol was `__wake_up_sync_key` with 12.40% of samples without GSO and 11.01% with GSO. Profiling itself disturbed pacing, so those runs are excluded from the tables. Kernel wakeups and VM scheduling still limit how precisely this sender can reproduce bursts. Measure actual packet arrival, decode latency and sustained drop-free rate on bare metal.
+
+## Linux UDP receiver
+
+The [receiver](src/udp.cpp) needs a destination address, a port and the expected number of messages. For example, run these in separate terminals after extracting `build/day.itch` as above. Wait for `ready` before starting the sender.
+
+```sh
+taskset -c 3 build/udp-recv 127.0.0.1 18000 --expect 268744780
+taskset -c 2 build/itch-replay build/day.itch 127.0.0.1 18000 --rate 5000000
+```
+
+Use the same `--session` and multicast `--interface` conventions as the checker. With a sender limit, set `--expect` to that limit. An independent expected count catches a missing tail even if all three end markers disappear. The default idle timeout is 30 seconds, adjustable with `--timeout-ms`.
+
+### Receive path
+
+One thread owns one socket, the sequence tracker and the decoded output. Reordering work across threads would require synchronization to preserve this stream's order. The [shared handler](include/feed/handler.hpp) validates every ITCH type and length during the Mold framing pass, before publishing any part of a datagram. The second pass decodes messages from the original buffers. The synchronous consumer gets the typed message, its payload span and sequence number. The handler records counts by type. In-order traffic requires no user-space queue or per-message allocation.
+
+- **Batching.** [recvmmsg](https://man7.org/linux/man-pages/man2/recvmmsg.2.html) receives into preallocated slots. The default `--wait spin --batch 8` polls with `MSG_DONTWAIT` on a dedicated core. `--wait block` sleeps for the first packet and drains immediately available packets with `MSG_WAITFORONE`. Neither waits to fill a batch. The cap ranges from 1 to 64. Blocking uses the socket timeout to avoid the partial-batch timeout issue documented for `recvmmsg`.
+- **Loss.** The default socket buffer request is 16 MiB. Use `--rcvbuf` to change it in bytes. The receiver prints the effective size. [SO_RXQ_OVFL](https://man7.org/linux/man-pages/man7/socket.7.html) reports cumulative socket drops on subsequent deliveries. It cannot expose an entirely lost tail. Sequence gaps, delayed or duplicate messages, wrong sessions, incorrect counts, missing end markers, socket drops and truncated payloads or control data all invalidate a run. The namespace script also reconciles control totals. The handler keeps decoding after a forward jump and suppresses repeated, overlapping and late packets.
+- **Slot reuse.** Each slot has 1,472 payload bytes and aligned ancillary storage for both drop and timestamp records. The kernel writes the used control length back into the message header. Restoring its capacity after every receive prevents a previous short entry from truncating later metadata. The [loopback tests](tests/udp_test.py) include a 1,473-byte packet whose first 1,472 bytes alone would pass every format check.
+
+### Three separate runs
+
+| Receiver arguments | Work performed |
+| --- | --- |
+| `--verify FILE` | Compare the first N reference records by sequence, length and raw bytes. Reconstruct each decoded payload independently. The reference is mapped and checked before bind. |
+| No extra flags | Materialize every field using the same compiler barrier as the CPU probe. No reference input or per-message timestamp reads. |
+| `--latency` | Materialize every field, then read the clock for each decoded message before updating type counts. The receiver stores one 64-bit interval per expected message in memory allocated before bind. |
+
+Latency starts at the Linux software receive timestamp delivered via [SO_TIMESTAMPING_NEW](https://docs.kernel.org/networking/timestamping.html) and ends at `CLOCK_REALTIME` in the typed callback. All messages in a datagram share the arrival timestamp. Later messages include time spent decoding and instrumenting earlier ones. The receiver selects exact nearest ranks after the drain. A [deterministic clock test](tests/latency_test.cpp) checks ranks on either side of the 100 and 1,000 sample boundaries. `p999_ns` denotes p99.9. Missing or negative intervals and failed feed checks suppress percentiles. Clock adjustments can distort a run. Segmented packets can share software timestamps. These timestamps describe the Linux software path, so the eventual UDP and AF_XDP comparison needs a common arrival clock.
+
+The namespace harness measures completed throughput from sender start through the later of the last data send return and completion of the receive batch containing the last decoded message. Both processes share the same monotonic clock. `drain_ns` reports the additional time after the send. The 20 ms end-marker drain is outside that interval. `receiver_cpu_us` covers socket setup, waiting for the sender, receipt and the end-marker drain.
+
+### UDP development measurements
+
+These runs used the same Apple M5 Pro Lima VM, 4 ARM64 vCPUs, 12 GiB, Ubuntu 24.04.5, Linux 6.8.0-147-generic and GCC 13.3 Release. IPv4 multicast crossed a veth pair at MTU 1,500, XDP off, sender on CPU 2 and receiver on CPU 3. Linux reported a 33,554,432-byte socket buffer. The sender used a batch cap of 32. Each of the following 48 trials passed the sequence and drop checks with zero major faults.
+
+The table gives **p50 / p99 / p99.9 in microseconds**, taking the median of each percentile over four runs per configuration. The [benchmark script](bench/udp.sh) runs configurations in forward and reverse order. We ran it twice. The timestamped slices used `--speed 1 --gso` and the same packet boundaries across configurations.
+
+| Exchange window | Blocking, 1 | Blocking, 8 | Polling, 8 |
+| --- | ---: | ---: | ---: |
+| 11:00:00 for 2 s | 9.666 / 18.250 / 27.333 | 9.833 / 19.041 / 52.208 | 0.625 / 2.333 / 12.771 |
+| 09:30:00 for 1 s | 6.230 / 14.458 / 22.583 | 6.292 / 15.688 / 914.677 | 0.666 / 2.062 / 12.708 |
+| 16:00:00 for 1 s | 6.146 / 18.146 / 35.125 | 5.917 / 17.271 / 29.791 | 0.667 / 7.583 / 15.521 |
+
+Polling reduced latency at a cost. At 11:00 the median receiver CPU time rose from 0.113 s for blocking with one slot to 2.041 s for polling with eight. At the close the sender still returned over 100 µs late for a median 1,132 of 1,010,803 data packets with polling. The VM could reproduce the average rate but missed individual deadlines. The opening p99.9 with blocking and eight slots ranged from 18.625 to 1,849.811 µs across the four runs. These results include scheduling noise.
+
+An earlier sweep tested polling caps of 1, 4, 8, 16, 32 and 64. In a follow-up with four closing runs each at 4, 8, 16 and 32, the median p99 values were 7.646, 7.084, 7.792 and 10.042 µs. Eight also had the lowest median p99.9. Larger batches can delay the first callback while the kernel copies more queued packets. Retune this limit on the physical NIC.
+
+The fourth workload used `--max --limit 20000000` with timestamps and segmentation disabled. Median completed rates for the three columns were 59.70, 47.69 and 47.25 million messages/s. Polling prioritized latency at the expense of packed throughput on this virtual link.
+
+Over six full-day `--max` runs, blocking with one slot completed a median **63.85 million messages/s** versus **46.23 million messages/s** polling with eight. Each configuration ran three times without drops. The sender's achieved rate changed with receiver settings, and both endpoints share the virtual link. This measures the combined system. Determining the receiver's sustained ceiling requires an independently verified offered load on physical hardware.
+
+To force loss, we repeated the 20-million-message replay with `RX_RCVBUF=4096` and the default polling receiver. The run failed as intended. The socket and namespace both reported 1,132 dropped packets. The tracker found 130 gaps totaling 50,118 messages, exactly the difference between sent and decoded totals.
+
+A separate `perf record -e cpu-clock -F 997` profile of the polling receiver during the closing burst found 3,663,672 empty polls in throughput mode. The leading symbols were `el0_svc` (20.83% of CPU samples) and libc `recvmmsg` (16.30%). System call overhead and waiting for more packets dominate that profile. Profile runs were excluded from the timing table.
+
+Reproduce the comparisons from the same uncompressed `build/day.itch`. The short trials use CPUs 2 and 3 by default. The following commands preserve each endpoint's raw output.
+
+```sh
+for pass in 1 2; do
+    ./bench/udp.sh build/day.itch > "build/udp-trials-$pass.txt" || exit 1
+done
+for config in spin:8 block:1 block:1 spin:8 spin:8 block:1; do
+    sudo env TX_CPU=2 RX_CPU=3 RX_MODE=throughput RX_EXPECT=268744780 \
+        RX_WAIT="${config%:*}" RX_BATCH="${config#*:}" \
+        ./scripts/replay-netns.sh build/day.itch --max || exit 1
+done > build/udp-full.txt
+```

@@ -55,7 +55,8 @@ inline void write_header(std::span<std::byte, header_size> out, const Header& he
 
 // Validate the whole datagram before it can advance a sequence tracker or
 // deliver a partial packet. A zero-length block is legal at the Mold layer.
-[[nodiscard]] inline std::optional<Header> parse(std::span<const std::byte> packet) noexcept {
+[[nodiscard]] inline std::optional<Header> parse_checked(std::span<const std::byte> packet,
+                                                         auto&& valid_message) noexcept {
     if (packet.size() < header_size) return std::nullopt;
     Header header;
     std::memcpy(header.session.data(), packet.data(), header.session.size());
@@ -72,11 +73,15 @@ inline void write_header(std::span<std::byte, header_size> out, const Header& he
     for (unsigned i = 0; i < header.count; ++i) {
         if (body.size() < 2) return std::nullopt;
         const std::size_t size = detail::load<std::uint16_t>(body.data());
-        if (size > body.size() - 2) return std::nullopt;
+        if (size > body.size() - 2 || !valid_message(body.subspan(2, size))) return std::nullopt;
         body = body.subspan(2 + size);
     }
     if (!body.empty()) return std::nullopt;
     return header;
+}
+
+[[nodiscard]] inline std::optional<Header> parse(std::span<const std::byte> packet) noexcept {
+    return parse_checked(packet, [](auto) { return true; });
 }
 
 // Precondition: parse(packet) succeeded and the datagram remains unchanged.

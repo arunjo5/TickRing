@@ -181,6 +181,8 @@ void transmit(int fd, const Options& o, Source source) {
               << "\nheartbeats " << stats.heartbeats << "\nend_markers 3"
               << "\nsendmmsg_calls " << stats.calls
               << "\ngso_calls " << stats.gso_calls << "\ngso_packets " << stats.gso_packets
+              << "\nsend_start_ns " << std::chrono::duration_cast<std::chrono::nanoseconds>(
+                     start.time_since_epoch()).count()
               << "\nelapsed_ns " << duration.count()
               << "\nmajor_faults " << after.ru_majflt - before.ru_majflt
               << "\nminor_faults " << after.ru_minflt - before.ru_minflt;

@@ -76,19 +76,29 @@ T number(std::string_view text, T low, T high) {
 inline constexpr unsigned max_batch = 64;
 inline constexpr std::size_t mtu_payload = 1472;  // 1500 - IPv4 - UDP.
 
-struct Options {
-    const char* file;
+struct Endpoint {
     sockaddr_in endpoint{};
     in_addr interface{};
     mold::Session session{'T','I','C','K','R','I','N','G','0','1'};
+    bool multicast() const { return IN_MULTICAST(ntohl(endpoint.sin_addr.s_addr)); }
+
+    void set_session(std::string_view value) {
+        if (value.size() != session.size() ||
+            !std::all_of(value.begin(), value.end(), [](char c) { return c >= 32 && c <= 126; })) {
+            throw std::runtime_error("session must contain exactly 10 printable ASCII characters");
+        }
+        std::copy(value.begin(), value.end(), session.begin());
+    }
+};
+
+struct Options : Endpoint {
+    const char* file;
     std::uint64_t limit = 0;
     std::size_t payload = mtu_payload;
     unsigned batch = 32;
     bool gso = false;
     Pacing pacing{};
     int timeout_ms = 30000;
-
-    bool multicast() const { return IN_MULTICAST(ntohl(endpoint.sin_addr.s_addr)); }
 };
 
 inline Options options(int argc, char** argv, bool sender) {
@@ -98,7 +108,7 @@ inline Options options(int argc, char** argv, bool sender) {
             (sender ? " [--speed FACTOR | --rate MSG_PER_SEC | --max] [--batch 1..64] [--payload 34..1472] [--gso]"
                     : " [--timeout-ms MS]"));
     }
-    Options o{argv[1]};
+    Options o{{}, argv[1]};
     o.endpoint.sin_family = AF_INET;
     o.endpoint.sin_addr = ipv4(argv[2]);
     o.endpoint.sin_port = htons(number<std::uint16_t>(argv[3], sender ? 1 : 0, 65535));
@@ -114,12 +124,7 @@ inline Options options(int argc, char** argv, bool sender) {
         } else if (key == "--interface" && o.multicast()) {
             o.interface = ipv4(arg());
         } else if (key == "--session") {
-            const std::string_view value = arg();
-            if (value.size() != o.session.size() ||
-                !std::all_of(value.begin(), value.end(), [](char c) { return c >= 32 && c <= 126; })) {
-                throw std::runtime_error("session must contain exactly 10 printable ASCII characters");
-            }
-            std::copy(value.begin(), value.end(), o.session.begin());
+            o.set_session(arg());
         } else if (!sender && key == "--timeout-ms") {
             o.timeout_ms = number<int>(arg(), 1, INT32_MAX);
         } else if (sender && key == "--payload") {

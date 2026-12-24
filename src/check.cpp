@@ -1,5 +1,5 @@
 #include "mold/sequence.hpp"
-#include "replay/linux.hpp"
+#include "replay/receiver.hpp"
 
 #include <array>
 #include <chrono>
@@ -9,34 +9,6 @@
 namespace {
 
 using namespace replay;
-
-void set_timeout(int fd, int ms) {
-    const timeval timeout{ms / 1000, (ms % 1000) * 1000};
-    checked(::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)), "SO_RCVTIMEO");
-}
-
-void listen_on(int fd, const Options& o) {
-    const int buffer = 16 * 1024 * 1024;
-    // In the isolated network test we have CAP_NET_ADMIN. Enlarge just this
-    // socket. An unprivileged check respects the kernel's ordinary buffer cap.
-    if (::setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &buffer, sizeof(buffer)) < 0) {
-        checked(::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof(buffer)), "SO_RCVBUF");
-    }
-    auto endpoint = o.endpoint;
-    checked(::bind(fd, reinterpret_cast<sockaddr*>(&endpoint), sizeof(endpoint)), "bind");
-    if (o.multicast()) {
-        const ip_mreq membership{o.endpoint.sin_addr, o.interface};
-        checked(::setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &membership,
-                             sizeof(membership)), "IP_ADD_MEMBERSHIP");
-    }
-    set_timeout(fd, o.timeout_ms);
-    int actual = 0;
-    socklen_t size = sizeof(actual);
-    checked(::getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &actual, &size), "SO_RCVBUF");
-    size = sizeof(endpoint);
-    checked(::getsockname(fd, reinterpret_cast<sockaddr*>(&endpoint), &size), "getsockname");
-    std::cout << "ready " << ntohs(endpoint.sin_port) << "\nreceive_buffer " << actual << std::endl;
-}
 
 // Correctness probe only. The reference file is already validated. A clean
 // session must reproduce its length prefixes and payloads in order, exactly.
@@ -141,7 +113,7 @@ int main(int argc, char** argv) try {
     const File file(o.file);
     const auto source = inspect(file.bytes(), mtu_payload, o.limit);
     const Fd fd(checked(::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), "socket"));
-    listen_on(fd.value, o);
+    listen_on(fd.value, o, o.timeout_ms);
     return verify(fd.value, o, source) ? 0 : 1;
 } catch (const std::exception& error) {
     std::cerr << "mold-check: " << error.what() << '\n';
