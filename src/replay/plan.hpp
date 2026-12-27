@@ -8,6 +8,8 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace replay {
 
@@ -35,10 +37,17 @@ struct Pacing {
 };
 
 struct Source {
+    struct Group {
+        std::uint16_t bytes;
+        std::uint16_t count;
+    };
+
     Bytes bytes;
     std::uint64_t messages;
     std::uint64_t first_ns;
     std::uint64_t last_ns;
+    std::size_t capacity;
+    std::vector<Group> packed;
 };
 
 // The file's length prefixes already have MoldUDP64's message-block format.
@@ -54,7 +63,12 @@ inline std::uint64_t timestamp(const std::byte* block) noexcept {
 
 // Scan the requested prefix before opening the sender. The file must stay
 // unchanged while mapped. Reading it here also warms the file-backed pages.
-inline Source inspect(Bytes file, std::size_t payload, std::uint64_t limit = 0) {
+inline Source inspect(Bytes file, std::size_t payload, std::uint64_t limit = 0,
+                      Mode mode = Mode::exchange_time) {
+    if (payload <= mold::header_size || payload > UINT16_MAX) throw std::runtime_error("invalid payload cap");
+    const auto capacity = payload - mold::header_size;
+    std::vector<Source::Group> packed;
+    Source::Group group{};
     std::uint64_t count = 0, first = 0, last = 0;
     std::size_t offset = 0;
     auto fail = [&](const char* why) {
@@ -71,6 +85,16 @@ inline Source inspect(Bytes file, std::size_t payload, std::uint64_t limit = 0) 
         }
         const auto stamp = timestamp(rest.data());
         if (stamp < last) fail("exchange timestamps out of order");
+        // Packed replays need only the size and count of each contiguous
+        // slice. Compute them while validation already has the lengths hot.
+        if (mode != Mode::exchange_time) {
+            if (group.bytes + size > capacity) {
+                packed.push_back(group);
+                group = {};
+            }
+            group.bytes = static_cast<std::uint16_t>(group.bytes + size);
+            ++group.count;
+        }
         if (count == 0) first = stamp;
         last = stamp;
         ++count;
@@ -78,7 +102,8 @@ inline Source inspect(Bytes file, std::size_t payload, std::uint64_t limit = 0) 
     }
     if (!count) fail("empty ITCH file");
     if (limit && count < limit) fail("fewer records than --limit");
-    return {file.first(offset), count, first, last};
+    if (group.count) packed.push_back(group);
+    return {file.first(offset), count, first, last, capacity, std::move(packed)};
 }
 
 struct Packet {
@@ -88,21 +113,30 @@ struct Packet {
     std::int64_t due_ns;
 };
 
-// Packetize only validated data. A few packet descriptors are enough even
-// when a day contains hundreds of millions of distinct exchange timestamps.
+// The source and mapped bytes must outlive this cursor. Exchange-time
+// replay streams groups on demand, avoiding a table of nearly one per tick.
 class Packetizer {
 public:
-    Packetizer(Source source, std::size_t payload, Pacing pacing)
-        : remaining_(source.bytes), capacity_(payload - mold::header_size),
-          first_(source.first_ns), pacing_(pacing) {}
+    Packetizer(const Source& source, Pacing pacing)
+        : remaining_(source.bytes), packed_(source.packed), capacity_(source.capacity),
+          first_(source.first_ns), pacing_(pacing) {
+        if (packed_.empty() != (pacing.mode == Mode::exchange_time)) {
+            throw std::invalid_argument("packet plan does not match replay mode");
+        }
+    }
+    Packetizer(Source&&, Pacing) = delete;
 
     [[nodiscard]] bool empty() const { return remaining_.empty(); }
 
     // inspect() guarantees each block fits by itself under this payload cap.
     Packet next() {
+        if (!packed_.empty()) {
+            const auto group = packed_.front();
+            packed_ = packed_.subspan(1);
+            return take(group.bytes, group.count, 0);
+        }
         const auto* start = remaining_.data();
-        const bool timed = pacing_.mode == Mode::exchange_time;
-        const auto stamp = timed ? timestamp(start) : first_;
+        const auto stamp = timestamp(start);
         std::size_t size = validated_size(start);
         std::uint16_t count = 1;
         while (size < remaining_.size()) {
@@ -110,18 +144,22 @@ public:
             const auto bytes = validated_size(p);
             if (size + bytes > capacity_) break;
             // Never pull a future message forward to fill a datagram.
-            if (timed && timestamp(p) != stamp) break;
+            if (timestamp(p) != stamp) break;
             size += bytes;
             ++count;
         }
+        return take(size, count, stamp - first_);
+    }
+
+private:
+    Packet take(std::size_t size, std::uint16_t count, std::uint64_t elapsed) {
         const auto blocks = remaining_.first(size);
         remaining_ = remaining_.subspan(size);
         const auto sequence = sent_ + 1;
         sent_ += count;
-        return {blocks, sequence, count, pacing_.deadline(stamp - first_, sent_)};
+        return {blocks, sequence, count, pacing_.deadline(elapsed, sent_)};
     }
 
-private:
     // inspect() checked both length bytes against itch::wire_size. All
     // supported lengths fit in one byte, so the high byte is known zero.
     static std::size_t validated_size(const std::byte* p) noexcept {
@@ -129,6 +167,7 @@ private:
     }
 
     Bytes remaining_;
+    std::span<const Source::Group> packed_;
     std::size_t capacity_;
     std::uint64_t first_;
     Pacing pacing_;

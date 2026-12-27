@@ -37,10 +37,17 @@ public:
             return;
         }
 
+        const auto next = sequence_.next();
         const auto seen = sequence_.observe(*header);
-        // Keep measuring the offered load after a forward gap. Never publish
-        // duplicate, delayed, overlapping or foreign packets to the consumer.
-        if (seen != mold::Observation::in_order && seen != mold::Observation::gap) return;
+        // A gap or overlap invalidates the trial. Keep decoding fresh data
+        // in sequence, including an overlap's previously unseen suffix.
+        std::size_t skip = 0;
+        if (seen == mold::Observation::overlap) [[unlikely]] {
+            if (sequence_.next() == next) return;
+            skip = static_cast<std::size_t>(next - header->sequence);
+        } else if (seen != mold::Observation::in_order && seen != mold::Observation::gap) {
+            return;
+        }
         if (header->count == mold::end_of_session) {
             ++end_markers;
             return;
@@ -50,7 +57,9 @@ public:
             return;
         }
         ++data_packets;
-        auto sequence = header->sequence;
+        // Ingress timestamps are keyed by the packet's original first sequence.
+        if constexpr (requires { consume.begin_packet(header->sequence); }) consume.begin_packet(header->sequence);
+        auto sequence = header->sequence + skip;
         mold::for_each_message(bytes, [&](Bytes payload) {
             const auto error = itch::decode(payload, [&](const auto& message) {
                 consume(message, payload, sequence);
@@ -61,7 +70,7 @@ public:
             // validation failure even if the type and length were correct.
             if (error != itch::Error::none) ++malformed;
             ++sequence;
-        });
+        }, skip);
     }
 
     [[nodiscard]] const mold::SequenceTracker& sequence() const { return sequence_; }

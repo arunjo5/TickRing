@@ -11,7 +11,8 @@ inline void set_timeout(int fd, int ms) {
     checked(::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)), "SO_RCVTIMEO");
 }
 
-inline void listen_on(int fd, const Endpoint& o, int timeout_ms, int buffer = 16 * 1024 * 1024) {
+inline void listen_on(int fd, const Endpoint& o, int timeout_ms,
+                      int buffer = 16 * 1024 * 1024, int ifindex = 0) {
     // In the isolated network test we have CAP_NET_ADMIN. Enlarge just this
     // socket. An unprivileged check respects the kernel's ordinary buffer cap.
     if (::setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &buffer, sizeof(buffer)) < 0) {
@@ -20,7 +21,7 @@ inline void listen_on(int fd, const Endpoint& o, int timeout_ms, int buffer = 16
     auto endpoint = o.endpoint;
     checked(::bind(fd, reinterpret_cast<sockaddr*>(&endpoint), sizeof(endpoint)), "bind");
     if (o.multicast()) {
-        const ip_mreq membership{o.endpoint.sin_addr, o.interface};
+        const ip_mreqn membership{o.endpoint.sin_addr, o.interface, ifindex};
         checked(::setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &membership,
                              sizeof(membership)), "IP_ADD_MEMBERSHIP");
     }

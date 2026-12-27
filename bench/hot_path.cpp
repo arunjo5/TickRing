@@ -30,8 +30,8 @@ std::uint64_t decode_all(Bytes bytes) {
     return count;
 }
 
-std::uint64_t packetize(Source input, Mode mode) {
-    Packetizer stream(input, mtu_payload, {mode, 1});
+std::uint64_t packetize(const Source& input, Mode mode) {
+    Packetizer stream(input, {mode, 1});
     std::uint64_t total = 0;
     while (!stream.empty()) {
         const auto packet = stream.next();
@@ -50,7 +50,8 @@ int main(int argc, char** argv) try {
     const std::string_view mode = argv[2];
     const auto passes = argc >= 4 ? number<int>(argv[3], 1, 10000) : 1;
     const auto limit = argc == 5 ? number<std::uint64_t>(argv[4], 1, UINT64_MAX) : 0;
-    const Source source = inspect(file.bytes(), mtu_payload, limit);
+    const auto packing = mode == "packed" ? Mode::unlimited : Mode::exchange_time;
+    const Source source = inspect(file.bytes(), mtu_payload, limit, packing);
     auto run = [&] {
         if (mode == "decode") return decode_all(source.bytes);
         if (mode == "inspect") {

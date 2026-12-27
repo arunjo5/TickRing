@@ -33,7 +33,7 @@ def check(expected, packets, *options, reject=False, **counters):
                 proc.kill()
     assert (proc.returncode > 0 if reject else proc.returncode == 0), (cmd, out, err)
     if not reject:
-        counters.update(messages=expected, gaps=0, missing=0, duplicates=0, late=0,
+        counters.update(messages=expected, gaps=0, missing=0, undelivered=0, duplicates=0, late=0,
                         malformed=0, truncated=0, errors=0, end_of_session=1)
     for key, value in counters.items():
         assert f"{key} {value}" in out.splitlines(), (key, value, out, err)
@@ -70,7 +70,10 @@ def test_session(path):
     end = HEADER.pack(SESSION, 4, 0xFFFF)
     check(3, [first, last, end], data_packets=2, type_S=2, type_A=1)
     check(3, [last, end], "--latency", reject=True, gaps=1, missing=2)
-    check(3, [last, first, end], reject=True, gaps=1, late=2, missing=0)
+    check(3, [last, first, end], reject=True, gaps=1, late=2, missing=0, undelivered=2)
+    overlap = HEADER.pack(SESSION, 2, 2) + ADD + STOP
+    check(3, [first, overlap, end], "--latency", reject=True, messages=3, data_packets=2,
+          duplicates=1, missing=0, undelivered=0, type_S=2, type_A=1, latency_samples=3)
     check(3, [first, first, last, end], reject=True, duplicates=2)
     check(3, [first], "--wait", "block", reject=True, missing=1, end_of_session=0)
     check(3, [first, last], "--wait", "spin", reject=True, missing=0, end_of_session=0)
@@ -82,6 +85,8 @@ def test_session(path):
         check(3, [bad, last, end], reject=True, malformed=1)
 
     path.write_bytes(START + ADD + STOP)
+    check(3, [first, overlap, end], "--verify", path, reject=True, duplicates=1,
+          matched_prefix_bytes=len(START + ADD + STOP))
     check(3, [first, last, end], "--verify", path, type_S=2, type_A=1)
     check(2, [first, HEADER.pack(SESSION, 3, 0xFFFF)], "--verify", path, type_S=1, type_A=1)
     # Valid ITCH with the correct type and sequence but a different price.

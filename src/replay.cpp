@@ -108,14 +108,14 @@ struct Stats {
     }
 };
 
-void transmit(int fd, const Options& o, Source source) {
+void transmit(int fd, const Options& o, const Source& source) {
     const bool timed = o.pacing.mode != Mode::unlimited;
     const auto target = o.pacing.deadline(source.last_ns - source.first_ns, source.messages);
     if (timed) {
         // Limit how much of the spin window Linux can use to coalesce wakeups.
         checked(::prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL), "PR_SET_TIMERSLACK");
     }
-    Packetizer stream(source, o.payload, o.pacing);
+    Packetizer stream(source, o.pacing);
     Batch batch;
     Stats stats;
     rusage before{}, after{};
@@ -205,7 +205,9 @@ void transmit(int fd, const Options& o, Source source) {
 int main(int argc, char** argv) try {
     const auto o = replay::options(argc, argv, true);
     const File file(o.file);
-    const auto source = inspect(file.bytes(), o.payload, o.limit);
+    const auto before = Clock::now();
+    const auto source = inspect(file.bytes(), o.payload, o.limit, o.pacing.mode);
+    const auto preparation = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - before);
     const Fd fd(checked(::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), "socket"));
     const int dont_fragment = IP_PMTUDISC_DO;
     checked(::setsockopt(fd.value, IPPROTO_IP, IP_MTU_DISCOVER, &dont_fragment,
@@ -217,6 +219,8 @@ int main(int argc, char** argv) try {
     checked(::connect(fd.value, reinterpret_cast<const sockaddr*>(&o.endpoint),
                       sizeof(o.endpoint)), "connect");
     transmit(fd.value, o, source);
+    std::cout << "input_prepare_ns " << preparation.count()
+              << "\npacket_plan_bytes " << source.packed.size() * sizeof(Source::Group) << '\n';
 } catch (const std::exception& error) {
     std::cerr << "itch-replay: " << error.what() << '\n';
     return 1;

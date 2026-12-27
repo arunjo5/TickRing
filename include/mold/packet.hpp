@@ -84,10 +84,14 @@ inline void write_header(std::span<std::byte, header_size> out, const Header& he
     return parse_checked(packet, [](auto) { return true; });
 }
 
-// Precondition: parse(packet) succeeded and the datagram remains unchanged.
+// Precondition: parse(packet) succeeded, the datagram remains unchanged
+// and skip does not exceed the number of message blocks.
 // Payload spans borrow the packet storage, including for empty messages.
-inline void for_each_message(std::span<const std::byte> packet, auto&& receive) {
+inline void for_each_message(std::span<const std::byte> packet, auto&& receive, std::size_t skip = 0) {
     auto body = packet.subspan(header_size);
+    for (std::size_t i = 0; i < skip; ++i) {
+        body = body.subspan(2 + detail::load<std::uint16_t>(body.data()));
+    }
     while (!body.empty()) {
         const std::size_t size = detail::load<std::uint16_t>(body.data());
         receive(body.subspan(2, size));

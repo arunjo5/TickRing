@@ -21,6 +21,24 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(itch-replay PRIVATE itch)
     target_link_libraries(mold-check PRIVATE itch)
 
+    option(TICKRING_XDP "Build the AF_XDP receiver and its BPF program" OFF)
+    if(TICKRING_XDP)
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(XDP REQUIRED IMPORTED_TARGET libxdp libbpf)
+        find_program(BPF_CLANG NAMES clang REQUIRED)
+        set(bpf_object "${CMAKE_CURRENT_BINARY_DIR}/feed.bpf.o")
+        add_custom_command(OUTPUT "${bpf_object}"
+            COMMAND "${BPF_CLANG}" -target bpf -O2 -g -Wall -Werror
+                    -I/usr/include/${CMAKE_LIBRARY_ARCHITECTURE}
+                    -I${CMAKE_CURRENT_SOURCE_DIR}/include -c
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/xdp/feed.bpf.c" -o "${bpf_object}"
+            DEPENDS src/xdp/feed.bpf.c src/xdp/abi.h include/feed/frame.h VERBATIM)
+        add_custom_target(feed-bpf DEPENDS "${bpf_object}")
+        add_executable(xdp-recv src/xdp.cpp)
+        add_dependencies(xdp-recv feed-bpf)
+        target_link_libraries(xdp-recv PRIVATE itch PkgConfig::XDP)
+    endif()
+
     add_executable(hot-path EXCLUDE_FROM_ALL bench/hot_path.cpp)
     target_include_directories(hot-path PRIVATE src)
     target_link_libraries(hot-path PRIVATE itch)
@@ -28,7 +46,7 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
-    foreach(test IN ITEMS wire bounds packet sequence plan handler)
+    foreach(test IN ITEMS wire bounds packet sequence plan handler frame checksum)
         add_executable(${test}_test tests/${test}_test.cpp)
         target_include_directories(${test}_test PRIVATE src)
         target_link_libraries(${test}_test PRIVATE itch)

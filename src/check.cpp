@@ -12,7 +12,7 @@ using namespace replay;
 
 // Correctness probe only. The reference file is already validated. A clean
 // session must reproduce its length prefixes and payloads in order, exactly.
-bool verify(int fd, const Options& o, Source source) {
+bool verify(int fd, const Options& o, const Source& source) {
     using Clock = std::chrono::steady_clock;
     using namespace std::chrono_literals;
     mold::SequenceTracker tracker(o.session);

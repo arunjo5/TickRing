@@ -33,11 +33,38 @@ done
 # Stage 2 checks the wire against the file. Stage 3 decodes the feed
 # without access to the reference except in the explicit verification run.
 mode=${RX_MODE:-check}
+path=${RX_PATH:-udp}
+nic=listen
+if [[ -n ${NAPI_CPU:-} ]]; then
+    if [[ ! $NAPI_CPU =~ ^[0-9]+$ || $mode != latency || $path == udp || ${XDP_MODE:-native} != native ]]; then
+        echo "NAPI_CPU requires a CPU number and a paired native XDP latency run" >&2
+        exit 2
+    fi
+    # The veth NAPI thread name must identify this run, even for concurrent tests.
+    nic="r$$"
+fi
+if [[ -n ${MAX_LATE_PPM:-} && ! $MAX_LATE_PPM =~ ^([0-9]{1,6}|1000000)$ ]]; then
+    echo "MAX_LATE_PPM must be in 0..1000000" >&2
+    exit 2
+fi
 if [[ $mode == check ]]; then
+    [[ $path == udp ]] || { echo "set RX_MODE for the XDP receiver" >&2; exit 2; }
     rx_args=("$build/mold-check" "$file")
     common+=("${limit[@]}")
 else
-    rx_args=("$build/udp-recv")
+    case $path in
+        udp) rx_args=("$build/udp-recv") ;;
+        xdp|pass)
+            rx_args=("$build/xdp-recv" "$nic")
+            common+=(--xdp-mode "${XDP_MODE:-native}")
+            if [[ $path == pass ]]; then
+                common+=(--udp)
+            else
+                common+=(--bind "${XDP_BIND:-copy}")
+                if [[ -n ${XDP_RING:-} ]]; then common+=(--ring-size "$XDP_RING"); fi
+            fi ;;
+        *) echo "unknown RX_PATH: $path" >&2; exit 2 ;;
+    esac
     common+=(--expect "${RX_EXPECT:?set RX_EXPECT to the replay message count}")
     if [[ -n ${RX_BATCH:-} ]]; then common+=(--batch "$RX_BATCH"); fi
     if [[ -n ${RX_WAIT:-} ]]; then common+=(--wait "$RX_WAIT"); fi
@@ -72,11 +99,23 @@ ip netns add "$tx"
 touch "$tmp/tx"
 ip netns add "$rx"
 touch "$tmp/rx"
-ip -n "$tx" link add feed type veth peer name listen netns "$rx"
+ip -n "$tx" link add feed type veth peer name "$nic" netns "$rx"
 ip -n "$tx" addr add 192.0.2.1/30 dev feed
-ip -n "$rx" addr add 192.0.2.2/30 dev listen
+ip -n "$rx" addr add 192.0.2.2/30 dev "$nic"
 ip -n "$tx" link set feed up
-ip -n "$rx" link set listen up
+ip -n "$rx" link set "$nic" up
+# AF_XDP sees frame bytes only. Complete UDP checksums before veth delivery
+# for both sides of the instrumented comparison.
+if [[ $path != udp || ${TX_CHECKSUM:-} == software ]]; then
+    for arg in "${args[@]}"; do
+        if [[ $arg == --gso ]]; then
+            echo "UDP segmentation requires checksum offload, disabled for XDP on veth" >&2
+            exit 2
+        fi
+    done
+    ip netns exec "$tx" ethtool -K feed tx off >/dev/null
+    echo "tx_checksum software"
+fi
 
 group=239.192.0.1
 port=18000
@@ -85,7 +124,7 @@ receiver=()
 if [[ -n ${TX_CPU:-} ]]; then sender=(taskset -c "$TX_CPU"); fi
 if [[ -n ${RX_CPU:-} ]]; then receiver=(taskset -c "$RX_CPU"); fi
 echo "Linux $(uname -rm), veth multicast, TX_CPU=${TX_CPU:-any} RX_CPU=${RX_CPU:-any}"
-echo "source $file, replay $*, receiver $mode"
+echo "source $file, replay $*, receiver $mode, path $path"
 ip netns exec "$rx" "${receiver[@]}" "${rx_args[@]}" "$group" "$port" \
     --interface 192.0.2.2 "${common[@]}" >"$tmp/check" &
 checker=$!
@@ -93,6 +132,18 @@ until grep -q '^ready ' "$tmp/check"; do
     if ! kill -0 "$checker" 2>/dev/null; then wait "$checker" || true; checker=; exit 1; fi
     sleep 0.02
 done
+if [[ -n ${NAPI_CPU:-} ]]; then
+    # Native XDP on veth creates the NAPI context at attachment. Move its
+    # work off the sender only after the receiver has signalled readiness.
+    ip netns exec "$rx" tee "/sys/class/net/$nic/threaded" <<<1 >/dev/null
+    thread=$(pgrep -x "napi/$nic-[0-9]+" || true)
+    if [[ ! $thread =~ ^[0-9]+$ ]]; then
+        echo "expected one NAPI thread for $nic" >&2
+        exit 1
+    fi
+    taskset -pc "$NAPI_CPU" "$thread"
+    echo "napi_cpu $NAPI_CPU"
+fi
 echo '[sender]'
 ip netns exec "$tx" "${sender[@]}" "$build/itch-replay" "$file" "$group" "$port" \
     --interface 192.0.2.1 "$@" | tee "$tmp/send"
@@ -108,6 +159,27 @@ totals() {
     grep -E '^(messages|data_packets|heartbeats|end_markers) ' "$1"
 }
 diff -u <(totals "$tmp/send") <(totals "$tmp/check") || rc=1
+if [[ -n ${NAPI_CPU:-} ]]; then
+    awk -v cpu="$NAPI_CPU" '
+        $1 == "xdp_matched" { all = $2 }
+        $1 == "xdp_matched_cpu_" cpu { here = $2 }
+        END { exit !(all && here == all) }
+    ' "$tmp/check" || { echo "XDP executed outside the requested NAPI CPU" >&2; rc=1; }
+fi
+# Delivery and schedule fidelity are separate checks. Keep the raw counters
+# on misses, but return failure when a requested pacing budget is exceeded.
+if [[ -n ${MAX_LATE_PPM:-} ]]; then
+    awk -v limit="$MAX_LATE_PPM" '
+        $1 == "data_packets" { packets = $2 }
+        $1 == "sender_late_over_100us" { late = $2; paced = 1 }
+        END {
+            ok = paced && packets && (late * 1000000 <= packets * limit)
+            print "max_late_ppm", limit
+            print "pacing_valid", ok
+            exit !ok
+        }
+    ' "$tmp/send" || { echo "missing or excessive sender lateness" >&2; rc=1; }
+fi
 # The namespace endpoints share a monotonic clock. Count any backlog
 # remaining after the last send in the completed throughput measurement.
 if [[ $mode == throughput && $rc == 0 ]]; then

@@ -2,7 +2,7 @@
 
 ## Where decoding begins
 
-`itch::decode` consumes a span containing one [ITCH 5.0](https://nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/NQTVITCHspecification.pdf) payload, starting at the type byte. The [historical reader](src/verify.cpp) consumes the two-byte big-endian record length. Keeping framing separate lets both future network paths pass exactly the same input to the decoder.
+`itch::decode` consumes a span containing one [ITCH 5.0](https://nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/NQTVITCHspecification.pdf) payload, starting at the type byte. The [historical reader](src/verify.cpp) consumes the two-byte big-endian record length. Keeping framing separate lets both network paths pass exactly the same input to the decoder.
 
 The decoder checks for an empty span before reading the type. Each layout names a message and the types of its body fields in wire order. The compiler derives both the decoder's length checks and a 256-byte lookup table for replay from those layouts. A wrong length, including a trailing byte, or an unknown type returns an error before any callback. There is no attempt to find the next message by scanning arbitrary bytes.
 
@@ -80,7 +80,9 @@ The sample preserves exchange message times and order. Original network packet b
 
 The first mode preserves quiet periods and bursts. Fixed rate smooths the day into a repeatable load. These modes generate different packet counts. Compare receivers using identical settings. Real-time replay of the whole day takes many hours.
 
-Before timing, both programs map the file and validate the selected records, including lengths, ITCH types, timestamp order and capacity. The scan checks the full two-byte length against the decoder's length table and reads only the common header. Every current ITCH layout fits in 255 bytes, enforced at compile time. After this check the packetizer can read just the low length byte on each iteration. Leave the file unchanged while mapped. Linux can reclaim pages under memory pressure, so the sender reports page faults. For performance work, use a resident input and check for faults.
+Before timing, both programs map the file and validate the selected records, including lengths, ITCH types, timestamp order and capacity. The scan checks the full two-byte length against the decoder's length table and reads only the common header. Every current ITCH layout fits in 255 bytes, enforced at compile time. After this check the exchange-time packetizer can read just the low length byte on each iteration. Leave the file unchanged while mapped. Linux can reclaim pages under memory pressure, so the sender reports page faults. For performance work, use a resident input and check for faults.
+
+For `--rate` and `--max`, validation also builds a compact packet plan. Each entry stores two 16-bit values, the byte length of a contiguous group of blocks and its message count. The cap bounds both. The sample day uses 5,746,639 entries, or 22,986,556 bytes before vector spare capacity. The sender advances a pointer by that length and a sequence by that count. It computes the fixed-rate deadline from the cumulative count. Exchange-time replay still groups on demand because it can require almost one packet per record.
 
 Historical length prefixes already match MoldUDP64 message blocks. A pair of `iovec` entries describes a new header and a contiguous range of original blocks. This avoids a userspace payload copy. Linux still copies the data into the network stack. The sender prepares a bounded batch of descriptors and uses [sendmmsg](https://man7.org/linux/man-pages/man2/sendmmsg.2.html) for only those already due. On a partial return it retries the unsent suffix. `--batch` controls the upper bound, from 1 to 64.
 
@@ -88,7 +90,7 @@ The sender sets up descriptor pointers once and reuses the batch. With `--gso`, 
 
 Deadlines use a single monotonic start time. At original speed, the exchange timestamp difference is already the exact nanosecond offset. For paced runs the sender requests one nanosecond of [timer slack](https://man7.org/linux/man-pages/man2/PR_SET_TIMERSLACK.2const.html) on its thread. This limits deliberate wake-up coalescing. The kernel can still schedule the thread late. The sender sleeps through long gaps, spins in the final 250 microseconds and catches up after delays without skipping records.
 
-The timer starts before packetization and ends after the last data send. It excludes the final control packets. Lateness compares the return time of each send call with each packet's deadline, an upper bound on kernel acceptance time for the batch. Check the tail counters as well as achieved rate. These measurements cannot tell us when a packet reached the receiver.
+The timer starts after validation and any packed plan construction, before preparing the first send batch. It ends after the last data send. It excludes the final control packets. Lateness compares the return time of each send call with each packet's deadline, an upper bound on kernel acceptance time for the batch. Check the tail counters as well as achieved rate. These measurements cannot tell us when a packet reached the receiver.
 
 ### Detecting loss
 
@@ -119,7 +121,7 @@ The [probe](bench/hot_path.cpp) times one pass over the resident sample on CPU 2
 | Construct packets at exchange timestamps | 0.664 s | 0.537 s | 19% |
 | Pack packets to the payload cap | 0.556 s | 0.550 s | Inconclusive |
 
-Each cell is the median of four full-day runs per version. We ran the original Stage 2 code and the optimized code in A B B A order twice, keeping all runs. These are elapsed times for separate passes. They cannot establish packet arrival latency. To compare two source trees, build the same probe against each tree's `include` and `src` directories. For the current tree, start from a Release build and the verified sample.
+Each cell is the median of four full-day runs per version. We ran the original Stage 2 code and the optimized code in A B B A order twice, keeping all runs. These are elapsed times for separate passes. They cannot establish packet arrival latency. To compare two source trees, build the same probe against each tree's `include` and `src` directories. Those results predate the Stage 4 packet plan. In the current probe, `packed` times consuming a prepared plan. Start from a Release build and the verified sample.
 
 ```sh
 gzip -dc data/12302019.NASDAQ_ITCH50.gz > build/day.itch
@@ -158,7 +160,7 @@ sudo env TX_CPU=2 RX_CPU=3 ./scripts/replay-netns.sh build/close.itch --speed 1 
 
 ## Linux UDP receiver
 
-The [receiver](src/udp.cpp) needs a destination address, a port and the expected number of messages. For example, run these in separate terminals after extracting `build/day.itch` as above. Wait for `ready` before starting the sender.
+The [receiver](src/udp/receive.hpp) needs a destination address, a port and the expected number of messages. For example, run these in separate terminals after extracting `build/day.itch` as above. Wait for `ready` before starting the sender.
 
 ```sh
 taskset -c 3 build/udp-recv 127.0.0.1 18000 --expect 268744780
@@ -172,7 +174,7 @@ Use the same `--session` and multicast `--interface` conventions as the checker.
 One thread owns one socket, the sequence tracker and the decoded output. Reordering work across threads would require synchronization to preserve this stream's order. The [shared handler](include/feed/handler.hpp) validates every ITCH type and length during the Mold framing pass, before publishing any part of a datagram. The second pass decodes messages from the original buffers. The synchronous consumer gets the typed message, its payload span and sequence number. The handler records counts by type. In-order traffic requires no user-space queue or per-message allocation.
 
 - **Batching.** [recvmmsg](https://man7.org/linux/man-pages/man2/recvmmsg.2.html) receives into preallocated slots. The default `--wait spin --batch 8` polls with `MSG_DONTWAIT` on a dedicated core. `--wait block` sleeps for the first packet and drains immediately available packets with `MSG_WAITFORONE`. Neither waits to fill a batch. The cap ranges from 1 to 64. Blocking uses the socket timeout to avoid the partial-batch timeout issue documented for `recvmmsg`.
-- **Loss.** The default socket buffer request is 16 MiB. Use `--rcvbuf` to change it in bytes. The receiver prints the effective size. [SO_RXQ_OVFL](https://man7.org/linux/man-pages/man7/socket.7.html) reports cumulative socket drops on subsequent deliveries. It cannot expose an entirely lost tail. Sequence gaps, delayed or duplicate messages, wrong sessions, incorrect counts, missing end markers, socket drops and truncated payloads or control data all invalidate a run. The namespace script also reconciles control totals. The handler keeps decoding after a forward jump and suppresses repeated, overlapping and late packets.
+- **Loss.** The default socket buffer request is 16 MiB. Use `--rcvbuf` to change it in bytes. The receiver prints the effective size. [SO_RXQ_OVFL](https://man7.org/linux/man-pages/man7/socket.7.html) reports cumulative socket drops on subsequent deliveries. It cannot expose an entirely lost tail. Sequence gaps, delayed or duplicate messages, wrong sessions, incorrect counts, missing end markers, socket drops and truncated payloads or control data all invalidate a run. The namespace script also reconciles control totals. The handler keeps decoding after a forward jump. It skips repeated or late records and decodes any fresh suffix of an overlap. For example, packets covering 1–3 and 3–5 publish 1–5 once and fail the run for duplicate 3. `missing` counts unresolved wire holes including a missing tail. `undelivered` counts expected messages that never reached the decoder, including late arrivals discarded after a gap healed.
 - **Slot reuse.** Each slot has 1,472 payload bytes and aligned ancillary storage for both drop and timestamp records. The kernel writes the used control length back into the message header. Restoring its capacity after every receive prevents a previous short entry from truncating later metadata. The [loopback tests](tests/udp_test.py) include a 1,473-byte packet whose first 1,472 bytes alone would pass every format check.
 
 ### Three separate runs
@@ -183,7 +185,7 @@ One thread owns one socket, the sequence tracker and the decoded output. Reorder
 | No extra flags | Materialize every field using the same compiler barrier as the CPU probe. No reference input or per-message timestamp reads. |
 | `--latency` | Materialize every field, then read the clock for each decoded message before updating type counts. The receiver stores one 64-bit interval per expected message in memory allocated before bind. |
 
-Latency starts at the Linux software receive timestamp delivered via [SO_TIMESTAMPING_NEW](https://docs.kernel.org/networking/timestamping.html) and ends at `CLOCK_REALTIME` in the typed callback. All messages in a datagram share the arrival timestamp. Later messages include time spent decoding and instrumenting earlier ones. The receiver selects exact nearest ranks after the drain. A [deterministic clock test](tests/latency_test.cpp) checks ranks on either side of the 100 and 1,000 sample boundaries. `p999_ns` denotes p99.9. Missing or negative intervals and failed feed checks suppress percentiles. Clock adjustments can distort a run. Segmented packets can share software timestamps. These timestamps describe the Linux software path, so the eventual UDP and AF_XDP comparison needs a common arrival clock.
+Latency starts at the Linux software receive timestamp delivered via [SO_TIMESTAMPING_NEW](https://docs.kernel.org/networking/timestamping.html) and ends at `CLOCK_REALTIME` in the typed callback. All messages in a datagram share the arrival timestamp. Later messages include time spent decoding and instrumenting earlier ones. The receiver selects exact nearest ranks after the drain. Each selection reuses the previous partition, so p99.9 scans only the upper 1% plus the previous rank. Keeping that rank handles coincident percentiles on short inputs. A [deterministic clock test](tests/latency_test.cpp) checks ranks on either side of the 100 and 1,000 sample boundaries. `p999_ns` denotes p99.9. Missing or negative intervals and failed feed checks suppress percentiles. Clock adjustments can distort a run. Segmented packets can share software timestamps. These timestamps describe the standalone socket path. Use the [paired measurements](#paired-measurements) for a common arrival clock.
 
 The namespace harness measures completed throughput from sender start through the later of the last data send return and completion of the receive batch containing the last decoded message. Both processes share the same monotonic clock. `drain_ns` reports the additional time after the send. The 20 ms end-marker drain is outside that interval. `receiver_cpu_us` covers socket setup, waiting for the sender, receipt and the end-marker drain.
 
@@ -223,3 +225,151 @@ for config in spin:8 block:1 block:1 spin:8 spin:8 block:1; do
         ./scripts/replay-netns.sh build/day.itch --max || exit 1
 done > build/udp-full.txt
 ```
+
+## AF_XDP receiver
+
+On Ubuntu 24.04 install `clang libxdp-dev libbpf-dev pkg-config ethtool` alongside the normal build tools. The XDP target is opt-in. The [loader](src/xdp/program.hpp) locates `feed.bpf.o` beside the executable. The privileged test uses only temporary network namespaces.
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTICKRING_XDP=ON
+cmake --build build
+ctest --test-dir build --output-on-failure
+sudo python3 tests/xdp_test.py build
+TX_CPU=2 RX_CPU=3 ./scripts/verify-day.sh --xdp
+```
+
+For a separate sender, the receiver syntax is `sudo taskset -c 3 build/xdp-recv DEVICE GROUP PORT --expect N --queue 0`. Supply the multicast group's local interface address via `--interface` if needed. The selected RX queue must receive the entire feed. Configure steering on a dedicated test NIC before the run. The program leaves other queues alone and counts matching traffic on them as an error.
+
+### Routing and ownership
+
+- **Filter.** The [XDP program](src/xdp/feed.bpf.c) passes unrelated frames to Linux. The [frame parser](include/feed/frame.h) accepts Ethernet with up to two VLAN tags and unfragmented IPv4 UDP addressed to the configured IP and port. It checks header lengths and excludes Ethernet padding. The receiver checks the frame again, caps the payload at 1,472 bytes and [validates the IPv4 and UDP checksums](src/xdp/checksum.hpp). A zero UDP checksum is permitted on IPv4. Only then does the existing Mold and ITCH handler see the payload.
+- **Attachment.** A private XSKMAP refers to one receive socket. A BPF link owns the attachment. The loader refuses to replace another program. Both paths detach as soon as the receiver finishes draining, before reading final counters or selecting percentiles. Closing the link also cleans up on exceptions. A separate membership socket joins multicast on the requested device. It receives no feed on the AF_XDP path.
+- **Modes.** The default is `--xdp-mode native --bind copy`. `--xdp-mode generic` exercises the software fallback explicitly. `--bind zero-copy` requires native XDP and a supporting driver. The loader forces the requested [AF_XDP bind mode](https://docs.kernel.org/networking/af_xdp.html) and checks `XDP_OPTIONS_ZEROCOPY` before readiness. A mismatch or unsupported mode fails the run.
+- **Rings.** One thread owns the [RX and FILL rings](src/xdp/socket.hpp). For an RX capacity of N, copy mode uses N aligned 4 KiB frames plus a spare batch of 64 for returns. Zero-copy keeps 2N frames to accommodate descriptors posted to the NIC. The FILL ring has 4N slots in both modes. Filling it completely in an early test left no space for returned frames while the kernel's published consumer index lagged behind RX. The extra slots resolve that without a retry loop. After synchronous decoding the receiver returns each frame's aligned base exactly once. It uses libxdp's acquire/release helpers and calls `poll` for explicit wakeups or blocking waits. In zero-copy mode it also checks the wakeup flag after every refill so an RX backlog cannot delay restarting a starved driver. This path still needs a physical NIC test.
+- **Loss.** In addition to common session checks, the receiver reports AF_XDP drop, invalid descriptor, ring-full and fill-starvation counters. It reconciles BPF matches with consumed packets, including controls. Bad checksums, redirect failures, unmatched totals or any counter indicating loss invalidate the run. Counters can overlap and must not be added together.
+
+### Paired measurements
+
+The comparison runs the same C program at native XDP ingress on both paths. In timing mode it reads `bpf_ktime_get_ns()` before parsing. For data packets the program stores the timestamp and full first-message sequence in a memory-mapped array indexed by the low 18 sequence bits. The socket branch returns `XDP_PASS` and reuses the [UDP receive loop](src/udp/receive.hpp). The AF_XDP branch redirects to the selected socket. Each branch consumes the timestamp once per packet and samples `CLOCK_MONOTONIC` after materializing each decoded message. An occupied slot, missing timestamp or sequence mismatch invalidates the measurement. The 4 MiB table is pre-touched before attachment.
+
+The single RX queue publishes the slot before packet delivery. RX ring release/acquire or the socket queue lock orders those BPF stores before the reader. The reader releases the slot by clearing the timestamp after reading both fields. The live test deliberately leaves a slot occupied with a truncated datagram, then sends a complete session. Both paths must report the collision and suppress percentiles even when the message count matches.
+
+This interval includes validation, queuing after XDP and the cost of the measurement itself. It excludes everything before the XDP hook, including time waiting for the driver to run. The standalone UDP software timestamps above have a different starting point. Physical NIC arrival measurements remain outstanding.
+
+The veth sender initially handed the peer partial checksums. All 20,219 frames in a one-million-message test failed the wire checksum check. The paired harness now completes checksums in software on the sending interface on both paths. This disables UDP segmentation on the virtual link, so the harness rejects `--gso` in these runs.
+
+Run from the repository root using the pinned uncompressed day described under [full-day CPU work](#full-day-cpu-work). In paired mode each configuration runs one unscored warm-up per workload, then the measured configurations run in forward and reverse order. Reverse the starting path between sweeps.
+
+The paired latency benchmark requires at least 99% of data sends to return within 100 µs of schedule. This is a development criterion on send-call completion. Set `MAX_LATE_PPM` before a run to choose a different allowance in parts per million. The default is 10,000. A miss prints `pacing_valid 0`, retains the raw observations and fails the sweep even if delivery was complete. Keep failed runs for diagnosis and exclude the affected comparison from performance claims. The standalone verification command checks delivery without imposing a pacing budget.
+
+Optional `NAPI_CPU=1` pins the private veth's native XDP receive processing to CPU 1 for both latency paths. This needs threaded NAPI and `pgrep` from procps. The harness checks the per-CPU XDP match counters after detach. Keep the same setting on both paths and report it. The uninstrumented UDP throughput baseline has no XDP attachment and uses the default veth scheduling.
+
+```sh
+CONFIGS="udp:8 xdp:8" ./bench/udp.sh --compare build/day.itch > build/compare-1.txt
+CONFIGS="xdp:8 udp:8" ./bench/udp.sh --compare build/day.itch > build/compare-2.txt
+WORKLOADS=full ./bench/udp.sh --compare build/day.itch > build/compare-full.txt
+NAPI_CPU=1 WORKLOADS="close paced" ./bench/udp.sh --compare build/day.itch > build/compare-threaded.txt
+```
+
+### Initial AF_XDP development results
+
+These runs predate the packed sender plan, warm-ups and pacing checks described above. UDP ran first in each mirrored sweep. The cold start and sender lateness prevent ranking the receivers from these figures.
+
+Lima VM on Apple M5 Pro, 4 ARM64 vCPUs, 12 GiB, Ubuntu 24.04.5, Linux 6.8.0-147-generic. GCC 13.3 Release, Clang 18 BPF target, libxdp 1.4.2 and libbpf 1.3.0. Multicast over veth, MTU 1,500, software checksums, sender batch 32 on CPU 2 and receiver on CPU 3. Both receivers spun with a batch cap of eight. The latency runs used native XDP pass or redirect on queue 0. AF_XDP used copy mode. No physical NIC was involved.
+
+The following **p50 / p99 / p99.9 in ns** are medians of four per-run percentiles per path at `--speed 1`. All 24 burst trials passed delivery and timestamp checks.
+
+| Exchange window | UDP with XDP pass | AF_XDP |
+| --- | ---: | ---: |
+| 11:00:00 for 2 s | 666.5 / 1,104 / 12,167 | 666.5 / 2,708.5 / 9,771.5 |
+| 09:30:00 for 1 s | 708 / 2,104.5 / 16,271 | 625 / 2,438 / 18,271 |
+| 16:00:00 for 1 s | 645.5 / 917 / 11,104 | 500 / 938 / 9,937.5 |
+
+The 21 ns difference at the close is smaller than one tick of the VM counter measured in the follow-up. The medians hide scheduling variability. One AF_XDP opening run reached 1,634,390 ns at p99.9. At the close a median 189,826.5 UDP and 128,677 AF_XDP sends out of 1,010,803 returned more than 100 µs late. The offered schedules were identical, but the actual pacing differed enough to rule out attributing the gap to kernel bypass alone.
+
+- **Capacity.** A closing trial with 4,096 RX slots hit 3,550 ring-full events and failed. Both 8,192 and 16,384 passed the subsequent burst sweep. The initial `--ring-size 16384` used 128 MiB of packet memory. The later pool adjustment preserves this RX capacity. A larger ring can also hide backlog, so inspect tail latency alongside losses.
+- **Page faults.** Explicitly touching writable timestamp pages and both ring mappings before attachment reduced the receiver's minor faults from 1,091 to four on the closing slice. No timed run reads a reference file.
+- **CPU cost.** A separate `perf record -e cpu-clock -F 997` closing throughput profile saw 58,887,116 empty polls and 87.55% of samples in the vDSO. Checking idle deadlines every 64 spins in a separate four-run experiment left p50 unchanged and worsened median p99.9 from 7,583 to 8,520.5 ns. We retained the simpler timeout check.
+
+For **full-day throughput**, the sender packed packets with `--max` and both receivers disabled per-message timing. UDP ran with XDP detached. AF_XDP used native redirect and copy mode. We repeated the full sweep with `WORKLOADS=full CONFIGS="udp:1 xdp:1" RX_WAIT=block` to include the fastest socket configuration from the previous stage. Each cell is the median completed rate of two drop-free days, in millions of messages per second.
+
+| Receive configuration | UDP | AF_XDP |
+| --- | ---: | ---: |
+| Polling, batch 8 | 43.91 | 49.03 |
+| Blocking, batch 1 | 56.12 | 50.44 |
+
+The ranking changed with the wait strategy. Comparing only polling would have missed the fastest configuration. The VM shares CPU and network resources with the sender and `--max` produced different offered rates. These observations establish neither a receiver ceiling nor the effect of NIC zero-copy.
+
+As a separate fixed-rate check, both paths verified the entire reference at a requested 20 million messages/s and matched all 8,251,407,909 bytes. We also ran the following instrumented replays at that rate. Allocate 8 bytes per expected message for latency samples, 2,149,958,240 bytes for this day. The ordinary UDP receiver uses `RX_PATH=pass` here so both paths share the XDP ingress clock.
+
+```sh
+for path in pass xdp xdp pass; do
+    sudo env TX_CPU=2 RX_CPU=3 RX_PATH="$path" RX_MODE=latency TX_CHECKSUM=software \
+        RX_EXPECT=268744780 ./scripts/replay-netns.sh build/day.itch --rate 20000000 || exit 1
+done > build/compare-paced.txt
+```
+
+Each trace had 268,744,780 valid samples with no reported loss. The sender averaged between 19,999,997 and 19,999,999 messages/s in all four runs. The UDP tail moved substantially on the repeat, so the table preserves the individual runs in execution order.
+
+| Full day, polling 8 | p50 ns | p99 ns | p99.9 ns | Sends over 100 µs late |
+| --- | ---: | ---: | ---: | ---: |
+| UDP | 1,417 | 29,706 | 353,806 | 35,511 |
+| AF_XDP | 1,000 | 13,332 | 58,163 | 10,703 |
+| AF_XDP | 1,000 | 14,083 | 59,122 | 26,721 |
+| UDP | 1,458 | 13,208 | 27,665 | 1,750 |
+
+### Sender and measurement follow-up
+
+The same 4-vCPU M5 Pro VM rebooted into **Linux 6.8.0-155-generic**. These development runs use Ubuntu 24.04.5, 12 GiB, GCC 13.3 Release, libxdp 1.4.2, libbpf 1.3.0, multicast veth, MTU 1,500 and software checksums. The sender runs on CPU 2 with batch 32 and the handler on CPU 3. AF_XDP uses native redirect, queue 0, copy mode and 16,384 RX slots. The experiments through the isolated full-day check used the original 128 MiB pool unless stated otherwise. UDP uses native pass for paired latency and no XDP for throughput. The ARM counter frequency register read 24 MHz. The smallest positive delta in one million consecutive monotonic reads was 41 ns.
+
+A separate full-day `--max` profile with `perf record -e cpu-clock -F 997` found 180,882,924 empty AF_XDP polls. Two vDSO instructions accounted for 48.83% of receiver samples. In the sender, 11.87% of process samples were in `transmit`, concentrated in the loop that followed the next record length. We moved packed boundary calculation into validation on both paths. The sender prints `input_prepare_ns` and `packet_plan_bytes` separately to make this cost visible.
+
+The following are **median completed millions of messages/s** with timing off. We alternated the original Stage 4 build and the packed plan in A B B A order, reversing the path order between pairs. Each polling cell covers four full days and each blocking cell two. All 24 runs passed loss checks. The original sender source is at `c997945`. For a sender-only rerun, build that revision's `itch-replay` and substitute it beside the current receivers in a separate build directory. Run `WORKLOADS=full ./bench/udp.sh --compare build/day.itch` on each build, setting `BUILD_DIR` accordingly. For the second configuration also set `RX_WAIT=block CONFIGS="udp:1 xdp:1"`.
+
+| Path and wait strategy | Original | Packed plan |
+| --- | ---: | ---: |
+| UDP polling, 8 | 44.49 | 40.73 |
+| AF_XDP polling, 8 | 52.94 | 59.60 |
+| UDP blocking, 1 | 53.81 | 60.44 |
+| AF_XDP blocking, 1 | 49.65 | 51.08 |
+
+The best observed configuration on each path improved in this experiment. **Polling UDP regressed** in all four runs relative to the original range. The shared veth link couples send and receive work. These rates describe the entire replay and establish no receiver ceiling.
+
+At a requested 20 million messages/s both optimized paths independently reconstructed all 8,251,407,909 bytes and matched every type count. Separate full-day latency trials used the same A B B A order, polling eight. The cells show the median p50 / p99 / p99.9 in ns from two runs. All eight trials decoded every message. The sender averaged 19,999,996 to 19,999,999 messages/s, rounded to integers. One original AF_XDP trial missed the subsequent pacing criterion, so the table is diagnostic only. UDP p99 increased with the plan.
+
+| Common XDP ingress to decoded message | Original | Packed plan |
+| --- | ---: | ---: |
+| UDP | 1,583.5 / 21,146 / 103,061 | 1,562 / 37,270.5 / 102,645.5 |
+| AF_XDP | 1,146 / 27,603.5 / 128,415.5 | 1,062.5 / 14,437.5 / 22,791 |
+
+Additional experiments used polling with batch eight.
+
+- **Packet memory.** In a separate A B B A test repeated twice with the original sender, 2 KiB AF_XDP frames halved the pool to 64 MiB. Median full-day throughput fell from 56.03 to 52.74 million messages/s. Closing p50 / p99 / p99.9 moved from 458 / 771 / 10,730 to 417 / 688 / 9,313.5 ns. Both closing schedules missed the pacing criterion. We kept 4 KiB frames.
+- **CPU placement.** The default veth ran almost all XDP matches on the sender CPU. With threaded NAPI on CPU 1, the median number of closing sends over 100 µs late fell from 259,264.5 to 14,521.5 for UDP and from 148,413.5 to 6,718.5 for AF_XDP across four trials per setting. The additional handoff raised median p99.9 from 17,646 to 28,978 ns and 11,145.5 to 34,853 ns respectively. In two subsequent mirrored sweeps with warm-ups, all 12 runs executed every match on CPU 1. Two of eight scored runs failed pacing despite complete delivery.
+- **Offline reporting.** On the same 268,744,780 AF_XDP intervals from a 20 million messages/s replay, selecting each rank over the whole array took 701.6 and 830.2 ms. Reusing partitions took 465.9 and 512.0 ms in A B B A order with identical results. The timer excluded resetting the sample array between trials. This affects only the report after reception.
+
+#### Full-day check with isolated receive processing
+
+`NAPI_CPU=1 CONFIGS="xdp:8 udp:8" WORKLOADS=paced ./bench/udp.sh --compare build/day.itch` replays at 20 million messages/s with the follow-up configuration above. Both paths warmed up once. Every measured run executed all 5,746,655 XDP matches including controls on CPU 1, decoded 268,744,780 messages and passed both delivery and pacing checks. Input validation and planning took 808–851 ms rounded to the nearest ms across the four measured runs.
+
+| Run order | Achieved messages/s | Sends over 100 µs late | p50 ns | p99 ns | p99.9 ns |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| AF_XDP | 19,999,998 | 1,306 | 4,500 | 30,167 | 93,959 |
+| UDP pass | 19,999,998 | 631 | 6,625 | 22,583 | 42,793 |
+| UDP pass | 19,999,996 | 1,950 | 5,584 | 16,459 | 32,709 |
+| AF_XDP | 19,999,999 | 205 | 4,541 | 27,417 | 83,418 |
+
+The median and tails favored different paths. Two runs each cannot establish a stable ranking. Send completion is only an upper bound on kernel acceptance, and this test does not match the packet-by-packet arrival schedule. The interval starts at XDP and includes clock reads for earlier messages sharing a datagram. Timed runs can also encounter timestamp slot reuse before exhausting RX space because the index advances by message count. A collision invalidates the timing even if the feed is complete.
+
+#### Copy-mode frame count
+
+With 4 KiB frames and the packed sender, a second A B B A experiment repeated twice reduced the frame count from 32,768 to 16,448. The 16,384-entry RX ring stayed the same. The receiver now reports `umem_bytes`. The default copy pool takes **64.25 MiB**. All eight full-day runs and eight closing bursts completed without loss or FILL starvation.
+
+| Pool | Median full-day `--max`, million messages/s | Closing p50 / p99 / p99.9 in ns |
+| --- | ---: | ---: |
+| 128 MiB | 60.70 | 458.5 / 791.5 / 7,708.5 |
+| 64.25 MiB | 60.47 | 437.5 / 792 / 7,834 |
+
+These tests used polling eight with default veth scheduling. The closing runs missed the pacing criterion. The smaller pool saves 63.75 MiB with a small observed throughput decrease and no clear latency advantage. The zero-copy pool remains unchanged until tested with a physical NIC.
+
+With the smaller pool, a separate full-day AF_XDP verification at a requested 20 million messages/s matched every byte. One final instrumented replay with NAPI on CPU 1 recorded 268,744,780 valid intervals at 19,999,994 messages/s with 1,183 sends over 100 µs late. Its p50 / p99 / p99.9 were 4,457 / 20,497 / 39,161 ns. This was an unpaired regression check. The variation from the earlier tails is another reason to repeat on the target NIC.

@@ -1,0 +1,77 @@
+#pragma once
+
+#include "../udp/options.hpp"
+#include "abi.h"
+
+#include <linux/if_link.h>
+#include <net/if.h>
+
+#include <bit>
+#include <vector>
+
+namespace xdp {
+
+struct Options : udp::Options {
+    const char* device = nullptr;
+    unsigned index = 0;
+    unsigned queue = 0;
+    unsigned ring = 16384;
+    bool native = true;
+    bool zero_copy = false;
+    bool pass = false;
+
+    [[nodiscard]] unsigned mode() const { return native ? XDP_FLAGS_DRV_MODE : XDP_FLAGS_SKB_MODE; }
+    [[nodiscard]] feed_endpoint target() const { return {endpoint.sin_addr.s_addr, endpoint.sin_port}; }
+};
+
+inline Options options(int argc, char** argv) {
+    if (argc < 6) {
+        throw std::runtime_error("usage: xdp-recv DEVICE IPV4 PORT --expect N [--queue N] "
+            "[--xdp-mode native|generic] [--bind copy|zero-copy] [--ring-size N] "
+            "[--interface LOCAL_IPV4] [--session TEN_CHARS] [--timeout-ms N] "
+            "[--batch 1..64] [--wait spin|block] [--verify FILE | --latency [--udp]]");
+    }
+    Options o;
+    o.device = argv[1];
+    std::vector<char*> common{argv[0], argv[2], argv[3]};
+    bool socket_buffer = false, xsk_flags = false;
+    for (int i = 4; i < argc; ++i) {
+        const std::string_view key = argv[i];
+        if (key == "--udp") {
+            o.pass = true;
+        } else if (key == "--latency") {
+            common.push_back(argv[i]);
+        } else {
+            if (++i == argc) throw std::runtime_error("missing value for " + std::string(key));
+            const std::string_view value = argv[i];
+            if (key == "--queue") {
+                o.queue = replay::number<unsigned>(value, 0, 65535);
+            } else if (key == "--xdp-mode") {
+                if (value != "native" && value != "generic") throw std::runtime_error("invalid XDP mode");
+                o.native = value == "native";
+            } else if (key == "--bind") {
+                if (value != "copy" && value != "zero-copy") throw std::runtime_error("invalid XSK bind mode");
+                o.zero_copy = value == "zero-copy";
+                xsk_flags = true;
+            } else if (key == "--ring-size") {
+                o.ring = replay::number<unsigned>(value, 64, 32768);
+                if (!std::has_single_bit(o.ring)) throw std::runtime_error("ring size must be a power of two");
+                xsk_flags = true;
+            } else {
+                if (key == "--rcvbuf") socket_buffer = true;
+                common.push_back(argv[i - 1]);
+                common.push_back(argv[i]);
+            }
+        }
+    }
+    static_cast<udp::Options&>(o) = udp::options(static_cast<int>(common.size()), common.data());
+    if (o.endpoint.sin_port == 0) throw std::runtime_error("provide a nonzero feed port");
+    if (o.pass && (!o.latency || xsk_flags)) throw std::runtime_error("--udp requires --latency without XSK options");
+    if (!o.pass && socket_buffer) throw std::runtime_error("--rcvbuf applies to UDP sockets only");
+    if (!o.native && o.zero_copy) throw std::runtime_error("zero-copy requires native XDP");
+    o.index = if_nametoindex(o.device);
+    if (!o.index) throw std::system_error(errno, std::generic_category(), o.device);
+    return o;
+}
+
+}  // namespace xdp

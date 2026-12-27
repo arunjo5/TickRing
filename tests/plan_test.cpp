@@ -52,7 +52,7 @@ int main() {
     const auto source = replay::inspect(file, 48);
     check(source.messages == 5 && source.first_ns == 0x0102fffffffeULL);
     check(source.last_ns == 0x0104ffffffffULL);
-    replay::Packetizer timed(source, 48, {Mode::exchange_time, 1.5});
+    replay::Packetizer timed(source, {Mode::exchange_time, 1.5});
     expect(timed, 1, 2, 0);
     expect(timed, 3, 1, 0);
     expect(timed, 4, 1, 4);
@@ -61,20 +61,23 @@ int main() {
 
     // One byte less forces single-message packets. Three sends at 3/s must
     // end at exactly one second despite the repeating fractional interval.
-    const auto prefix = replay::inspect(file, 47, 3);
+    const auto prefix = replay::inspect(file, 47, 3, Mode::fixed_rate);
     check(prefix.messages == 3 && prefix.first_ns == prefix.last_ns);
-    replay::Packetizer fixed(prefix, 47, {Mode::fixed_rate, 3});
+    replay::Packetizer fixed(prefix, {Mode::fixed_rate, 3});
     expect(fixed, 1, 1, 333'333'334);
     expect(fixed, 2, 1, 666'666'667);
     expect(fixed, 3, 1, 1'000'000'000);
     check(fixed.empty());
 
-    replay::Packetizer packed(source, 48, {Mode::fixed_rate, 4});
+    const auto plan = replay::inspect(file, 48, 0, Mode::fixed_rate);
+    check(source.packed.empty() && plan.packed.size() == 3);
+    replay::Packetizer packed(plan, {Mode::fixed_rate, 4});
     expect(packed, 1, 2, 500'000'000);
     expect(packed, 3, 2, 1'000'000'000);
     expect(packed, 5, 1, 1'250'000'000);
     check(packed.empty());
-    replay::Packetizer unlimited(source, 90, {Mode::unlimited});
+    const auto single = replay::inspect(file, 90, 0, Mode::unlimited);
+    replay::Packetizer unlimited(single, {Mode::unlimited});
     expect(unlimited, 1, 5, 0);
     check(unlimited.empty());
 

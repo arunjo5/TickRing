@@ -1,24 +1,27 @@
 # TickRing
 
-TickRing is a C++20 Nasdaq market data feed handler. The [Linux UDP receiver](src/udp.cpp) decodes ITCH 5.0 directly from reusable packet buffers, tracks message sequences and measures per-message latency. The next step is to run the [same handler](include/feed/handler.hpp) over AF_XDP and compare both paths on one physical NIC.
+TickRing is a C++20 Nasdaq market data feed handler. It compares [batched UDP sockets](src/udp/receive.hpp) with [AF_XDP](src/xdp.cpp) on the same Linux interface. Both paths use the [same ITCH decoder and sequence tracker](include/feed/handler.hpp). A [C XDP program](src/xdp/feed.bpf.c) timestamps incoming packets at the same point for paired latency tests.
 
 ## Full-day check
 
-The [December 30, 2019 sample](https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/) contains **268,744,780 messages** across 18 types. Handwritten tests cover all 23 types in the [specification](https://nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/NQTVITCHspecification.pdf).
+The [December 30, 2019 sample](https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/) contains **268,744,780 messages** across 18 types. Handwritten tests cover all 23 types in the [ITCH 5.0 specification](https://nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/NQTVITCHspecification.pdf).
 
-The [replay sender](src/replay.cpp) sent the day in **5,746,639 multicast data packets** across a Linux virtual Ethernet link. The UDP receiver decoded every message, reconstructed all 8,251,407,909 source bytes and reported zero gaps, duplicates or socket drops. See [per-type counts](results/12302019.txt) and [development measurements](DESIGN.md#linux-udp-receiver). The final latency and drop-free rate comparison requires bare metal.
+The [replay sender](src/replay.cpp) sent the day in **5,746,639 multicast data packets** per path. Both receivers decoded every message and reconstructed all 8,251,407,909 source bytes with zero gaps or duplicates. See [per-type counts](results/12302019.txt) and [measurement details](DESIGN.md#af_xdp-receiver).
+
+These are Linux VM checks over virtual Ethernet. AF_XDP ran in native XDP **copy mode**. Zero-copy support, final latency and sustained drop-free rates still need a physical NIC.
 
 ## Run on Linux
 
-Use 64-bit Linux with GCC 13 or Clang 18, CMake 3.20+, Ninja, Python 3, Bash, curl, gzip, coreutils and diffutils. The network check uses iproute2 and sudo for two temporary network namespaces. Allow 12 GB of free disk space.
+Use 64-bit Linux, GCC 13 or Clang 18, CMake 3.20+, Ninja, Python 3, Bash, curl, gzip, coreutils, diffutils, iproute2 and sudo. AF_XDP also needs a BPF-capable Clang, pkg-config, libbpf and libxdp development headers and ethtool. Allow 12 GB of free disk space.
 
 ```sh
-./scripts/verify-day.sh --udp --gso
+./scripts/verify-day.sh --udp
+./scripts/verify-day.sh --xdp
 ```
 
-This builds and tests the code, verifies the pinned download, then checks the full day over UDP. A separate replay measures the closing burst at exchange pace. Logs go to `build/udp-{day,close}.txt`. Omit `--gso` to disable sender segmentation, or omit both flags for offline verification.
+Each command builds and tests the code, verifies the pinned download and replays the day and closing burst in temporary network namespaces. Logs go to `build/{udp,xdp}-{day,close}.txt`. Use the [paired benchmark](DESIGN.md#paired-measurements) to compare latency with a common clock.
 
-For tests without the download, run
+For tests without downloading data, run
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release

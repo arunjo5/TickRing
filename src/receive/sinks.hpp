@@ -46,16 +46,17 @@ struct Verify {
 
 // Exact nearest-rank selection after the socket is drained. No sorting or
 // allocation during reception. Each message inherits its datagram's RX time.
-class Latency {
+template<clockid_t ClockId>
+class TimedDecode {
 public:
-    explicit Latency(std::size_t count) : samples_(count) {}
+    explicit TimedDecode(std::size_t count) : samples_(count) {}
 
     std::uint64_t arrival_ns = 0;
 
     void operator()(const auto& message, feed::Bytes, std::uint64_t) {
         materialize(message);
         timespec now;
-        if (::clock_gettime(CLOCK_REALTIME, &now) != 0) throw std::runtime_error("clock_gettime");
+        if (::clock_gettime(ClockId, &now) != 0) throw std::runtime_error("clock_gettime");
         const auto ns = static_cast<std::uint64_t>(now.tv_sec) * 1000000000 +
                         static_cast<std::uint64_t>(now.tv_nsec);
         if (arrival_ns == 0 || ns < arrival_ns || used_ == samples_.size()) [[unlikely]] {
@@ -69,21 +70,27 @@ public:
 
     void report(bool valid) {
         std::cout << "latency_samples " << used_ << "\ntimestamp_errors " << invalid_ << '\n';
-        if (!valid || !complete()) return;
+        if (!valid || !used_ || !complete()) return;
+        // Query ranks in ascending order. nth_element already partitioned
+        // everything below the last rank. Keep that rank in the range so
+        // coincident percentiles also work on small samples.
+        auto* first = samples_.data();
+        const auto percentile = [&](std::size_t permille) {
+            const auto rank = (used_ / 1000) * permille + ((used_ % 1000) * permille + 999) / 1000;
+            auto* value = samples_.data() + rank - 1;
+            std::nth_element(first, value, samples_.data() + used_);
+            first = value;
+            return *value;
+        };
         std::cout << "p50_ns " << percentile(500) << "\np99_ns " << percentile(990)
                   << "\np999_ns " << percentile(999) << '\n';
     }
 
 private:
-    std::uint64_t percentile(std::size_t permille) {
-        const auto rank = (used_ / 1000) * permille + ((used_ % 1000) * permille + 999) / 1000;
-        auto* value = samples_.data() + rank - 1;
-        std::nth_element(samples_.data(), value, samples_.data() + used_);
-        return *value;
-    }
-
     std::vector<std::uint64_t> samples_;
     std::size_t used_ = 0, invalid_ = 0;
 };
+
+using Latency = TimedDecode<CLOCK_REALTIME>;
 
 }  // namespace udp

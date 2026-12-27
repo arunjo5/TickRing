@@ -104,6 +104,15 @@ def test_segmentation(path):
     # Runs of unequal strides and a tail below the segmentation threshold.
     short = event(ord("O"), 0)
     delete = struct.pack("!Hc18x", 19, b"D")
+    # The 35-byte block budget fits a delete plus an event exactly.
+    # Verify the partial final group when the limit cuts through the file.
+    path.write_bytes(delete + short * 2 + delete * 3)
+    expected = [HEADER.pack(SESSION, 1, 2) + delete + short,
+                HEADER.pack(SESSION, 3, 2) + short + delete,
+                HEADER.pack(SESSION, 5, 1) + delete] + [HEADER.pack(SESSION, 6, 0xFFFF)] * 3
+    for pacing in [("--max",), ("--rate", "100000")]:
+        assert capture(path, *pacing, "--limit", "5", "--payload", "55", "--batch", "2") == expected
+
     path.write_bytes(short * 5 + delete * 5 + short * 2)
     options = ("--max", "--payload", "41")
     expected = capture(path, *options, gso_packets=0)

@@ -2,13 +2,18 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-if (( $# > 2 )) || [[ $# -ge 1 && $1 != --network && $1 != --udp ]] || [[ $# == 2 && $2 != --gso ]]; then
-    echo "usage: $0 [--network|--udp [--gso]]" >&2
+path=udp
+cmake_args=()
+if [[ ${1:-} == --xdp && $# == 1 ]]; then
+    path=xdp
+    cmake_args=(-DTICKRING_XDP=ON)
+elif (( $# > 2 )) || [[ $# -ge 1 && $1 != --network && $1 != --udp ]] || [[ $# == 2 && $2 != --gso ]]; then
+    echo "usage: $0 [--network [--gso] | --udp [--gso] | --xdp]" >&2
     exit 2
 fi
 
 build=${BUILD_DIR:-build}
-cmake -S . -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+cmake -S . -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON "${cmake_args[@]}"
 cmake --build "$build"
 ctest --test-dir "$build" --output-on-failure
 
@@ -46,14 +51,14 @@ if (( $# )); then
     name=${1#--}
     run_network() {
         local label=$1 mode=check
-        if [[ $name == udp ]]; then mode=$2; fi
+        if [[ $name != network ]]; then mode=$2; fi
         sudo env BUILD_DIR="$build" TX_CPU="${TX_CPU:-}" RX_CPU="${RX_CPU:-}" \
-            RX_MODE="$mode" RX_EXPECT="$3" RX_WAIT="${RX_WAIT:-}" RX_BATCH="${RX_BATCH:-}" \
+            RX_PATH="$path" RX_MODE="$mode" RX_EXPECT="$3" RX_WAIT="${RX_WAIT:-}" RX_BATCH="${RX_BATCH:-}" \
             ./scripts/replay-netns.sh "$work/$label.itch" "${@:4}" "${extra[@]}" | tee "$build/$name-$label.txt"
     }
     run_network day verify 268744780 --rate 5000000
-    if [[ $name == udp ]]; then
-        diff -u <(tail -n +4 results/12302019.txt) <(sed -n 's/^type_//p' "$build/udp-day.txt")
+    if [[ $name != network ]]; then
+        diff -u <(tail -n +4 results/12302019.txt) <(sed -n 's/^type_//p' "$build/$name-day.txt")
     fi
     # The busiest whole exchange second in this pinned sample starts at 16:00:00.
     dd if="$work/day.itch" of="$work/close.itch" bs=1M skip=8181969927B count=22354929B status=none
