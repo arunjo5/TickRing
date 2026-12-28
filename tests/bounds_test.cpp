@@ -1,4 +1,5 @@
 #include "itch/decode.hpp"
+#include "reference.hpp"
 #include "round_trip.hpp"
 
 #include <array>
@@ -20,6 +21,19 @@ constexpr std::array<unsigned, 256> sizes = [] {
     return s;
 }();
 
+bool same_decode(std::span<const std::byte> payload, const reference::Message& original) {
+    const auto changed = reference::decode(payload);
+    if (changed == original) return false;
+    unsigned calls = 0;
+    bool matches = false;
+    const auto status = itch::decode(payload, [&](auto message) {
+        ++calls;
+        const auto* expected = std::get_if<decltype(message)>(&changed);
+        matches = expected && *expected == message;
+    });
+    return status == itch::Error::none && calls == 1 && matches;
+}
+
 void check(unsigned type, std::span<std::byte> payload) {
     using itch::Error;
     Error expected = Error::none;
@@ -32,10 +46,22 @@ void check(unsigned type, std::span<std::byte> payload) {
     }
 
     int calls = 0;
-    bool matches = true;
+    const auto other = reference::decode(payload);
+    bool matches = std::holds_alternative<std::monostate>(other) == (expected != Error::none);
     const auto result = itch::decode(payload, [&](auto message) {
         ++calls;
-        matches = audit::matches_wire(message, payload);
+        const auto* decoded = std::get_if<decltype(message)>(&other);
+        matches &= decoded && *decoded == message && audit::matches_wire(message, payload);
+        // Each non-type byte must change a decoded value, and the two
+        // decoders must still agree after every individual bit flip.
+        for (auto& byte : payload.subspan(1)) {
+            for (unsigned bit = 0; bit < 8; ++bit) {
+                const auto mask = static_cast<std::byte>(1u << bit);
+                byte ^= mask;
+                matches &= same_decode(payload, other);
+                byte ^= mask;
+            }
+        }
         // A verifier that silently discards high timestamp bits would pass
         // an exact round trip even if the decoder set bits outside the field.
         message.header.timestamp_ns |= 1ULL << 48;

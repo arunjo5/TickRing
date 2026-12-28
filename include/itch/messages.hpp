@@ -15,12 +15,16 @@ struct Header {
     std::uint16_t stock_locate;
     std::uint16_t tracking_number;
     std::uint64_t timestamp_ns;  // 48 bits on the wire, since midnight.
+
+    bool operator==(const Header&) const = default;
 };
 
 struct SystemEvent {
     static constexpr char type = 'S';
     Header header;
     char event_code;
+
+    bool operator==(const SystemEvent&) const = default;
 };
 
 struct StockDirectory {
@@ -40,6 +44,8 @@ struct StockDirectory {
     char etp_flag;
     std::uint32_t etp_leverage_factor;
     char inverse_indicator;
+
+    bool operator==(const StockDirectory&) const = default;
 };
 
 struct StockTradingAction {
@@ -49,6 +55,8 @@ struct StockTradingAction {
     char trading_state;
     char reserved;
     std::array<char, 4> reason;
+
+    bool operator==(const StockTradingAction&) const = default;
 };
 
 struct RegSho {
@@ -56,6 +64,8 @@ struct RegSho {
     Header header;
     Stock stock;
     char action;
+
+    bool operator==(const RegSho&) const = default;
 };
 
 struct MarketParticipantPosition {
@@ -66,6 +76,8 @@ struct MarketParticipantPosition {
     char primary_market_maker;
     char market_maker_mode;
     char participant_state;
+
+    bool operator==(const MarketParticipantPosition&) const = default;
 };
 
 struct MwcbDeclineLevel {
@@ -74,12 +86,16 @@ struct MwcbDeclineLevel {
     Price8 level_1;
     Price8 level_2;
     Price8 level_3;
+
+    bool operator==(const MwcbDeclineLevel&) const = default;
 };
 
 struct MwcbStatus {
     static constexpr char type = 'W';
     Header header;
     char breached_level;
+
+    bool operator==(const MwcbStatus&) const = default;
 };
 
 struct IpoQuotingPeriod {
@@ -89,6 +105,8 @@ struct IpoQuotingPeriod {
     std::uint32_t release_time_seconds;
     char release_qualifier;
     Price4 ipo_price;
+
+    bool operator==(const IpoQuotingPeriod&) const = default;
 };
 
 struct AuctionCollar {
@@ -99,6 +117,8 @@ struct AuctionCollar {
     Price4 upper_price;
     Price4 lower_price;
     std::uint32_t extension;
+
+    bool operator==(const AuctionCollar&) const = default;
 };
 
 struct OperationalHalt {
@@ -107,6 +127,8 @@ struct OperationalHalt {
     Stock stock;
     char market_code;
     char action;
+
+    bool operator==(const OperationalHalt&) const = default;
 };
 
 struct AddOrder {
@@ -117,6 +139,8 @@ struct AddOrder {
     std::uint32_t shares;
     Stock stock;
     Price4 price;
+
+    bool operator==(const AddOrder&) const = default;
 };
 
 struct AddOrderWithMpid {
@@ -128,6 +152,8 @@ struct AddOrderWithMpid {
     Stock stock;
     Price4 price;
     Mpid attribution;
+
+    bool operator==(const AddOrderWithMpid&) const = default;
 };
 
 struct OrderExecuted {
@@ -136,6 +162,8 @@ struct OrderExecuted {
     std::uint64_t order_reference;
     std::uint32_t executed_shares;
     std::uint64_t match_number;
+
+    bool operator==(const OrderExecuted&) const = default;
 };
 
 struct OrderExecutedWithPrice {
@@ -146,6 +174,8 @@ struct OrderExecutedWithPrice {
     std::uint64_t match_number;
     char printable;
     Price4 execution_price;
+
+    bool operator==(const OrderExecutedWithPrice&) const = default;
 };
 
 struct OrderCancel {
@@ -153,12 +183,16 @@ struct OrderCancel {
     Header header;
     std::uint64_t order_reference;
     std::uint32_t cancelled_shares;
+
+    bool operator==(const OrderCancel&) const = default;
 };
 
 struct OrderDelete {
     static constexpr char type = 'D';
     Header header;
     std::uint64_t order_reference;
+
+    bool operator==(const OrderDelete&) const = default;
 };
 
 struct OrderReplace {
@@ -168,6 +202,8 @@ struct OrderReplace {
     std::uint64_t new_reference;
     std::uint32_t shares;
     Price4 price;
+
+    bool operator==(const OrderReplace&) const = default;
 };
 
 struct Trade {
@@ -179,6 +215,8 @@ struct Trade {
     Stock stock;
     Price4 price;
     std::uint64_t match_number;
+
+    bool operator==(const Trade&) const = default;
 };
 
 struct CrossTrade {
@@ -189,12 +227,16 @@ struct CrossTrade {
     Price4 cross_price;
     std::uint64_t match_number;
     char cross_type;
+
+    bool operator==(const CrossTrade&) const = default;
 };
 
 struct BrokenTrade {
     static constexpr char type = 'B';
     Header header;
     std::uint64_t match_number;
+
+    bool operator==(const BrokenTrade&) const = default;
 };
 
 struct OrderImbalance {
@@ -209,6 +251,8 @@ struct OrderImbalance {
     Price4 current_reference_price;
     char cross_type;
     char price_variation_indicator;
+
+    bool operator==(const OrderImbalance&) const = default;
 };
 
 struct RetailPriceImprovement {
@@ -216,6 +260,8 @@ struct RetailPriceImprovement {
     Header header;
     Stock stock;
     char interest_flag;
+
+    bool operator==(const RetailPriceImprovement&) const = default;
 };
 
 struct DirectListing {
@@ -229,6 +275,8 @@ struct DirectListing {
     std::uint64_t near_execution_time;
     Price4 lower_collar;
     Price4 upper_collar;
+
+    bool operator==(const DirectListing&) const = default;
 };
 
 }  // namespace itch

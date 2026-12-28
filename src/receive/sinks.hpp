@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../reference.hpp"
 #include "../round_trip.hpp"
 #include "feed/handler.hpp"
 
@@ -7,6 +8,8 @@
 #include <cstring>
 #include <ctime>
 #include <iostream>
+#include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace udp {
@@ -21,27 +24,58 @@ struct Throughput {
     void operator()(const auto& message, feed::Bytes, std::uint64_t) const { materialize(message); }
 };
 
-struct Verify {
-    feed::Bytes remaining;
-    std::uint64_t matched = 0, next = 1;
-    bool failed = false;
+// Only verification runs map a file or call the independent decoder. Stop
+// matching on the first error but leave the feed handler counting packets.
+class Verify {
+public:
+    Verify(feed::Bytes file, std::uint64_t expected) : remaining_(reference::prefix(file, expected)) {}
 
     void operator()(const auto& message, feed::Bytes payload, std::uint64_t sequence) {
-        if (failed) return;
-        // The reference was validated before bind. Require the same record
-        // boundary, raw bytes and independent reconstruction from fields.
-        const auto size = payload.size();
-        if (sequence != next || remaining.size() < size + 2 ||
-            mold::detail::load<std::uint16_t>(remaining.data()) != size ||
-            std::memcmp(remaining.data() + 2, payload.data(), size) != 0 ||
-            !audit::matches_wire(message, payload)) {
-            failed = true;
+        if (!error_.empty()) return;
+        if (sequence != records_ + 1) {
+            error_ = "sequence";
             return;
         }
-        ++next;
-        matched += size + 2;
-        remaining = remaining.subspan(size + 2);
+        const auto size = payload.size();
+        if (remaining_.size() < size + 2 ||
+            256u * std::to_integer<unsigned>(remaining_[0]) + std::to_integer<unsigned>(remaining_[1]) != size) {
+            error_ = "length";
+            return;
+        }
+        const auto original = remaining_.subspan(2, size);
+        if (std::memcmp(original.data(), payload.data(), size) != 0) {
+            error_ = "payload";
+            return;
+        }
+        // Decode from the original file at this sequence, independently of
+        // how the receiver interpreted the packet. Never compare object padding.
+        const auto expected = reference::decode(original);
+        const auto* value = std::get_if<std::remove_cvref_t<decltype(message)>>(&expected);
+        if (!value || *value != message) {
+            error_ = "fields";
+            return;
+        }
+        if (!audit::matches_wire(message, payload)) {
+            error_ = "round_trip";
+            return;
+        }
+        ++records_;
+        matched_ += size + 2;
+        remaining_ = remaining_.subspan(size + 2);
     }
+
+    [[nodiscard]] std::uint64_t records() const { return records_; }
+    [[nodiscard]] std::size_t matched() const { return matched_; }
+    [[nodiscard]] std::string_view error() const {
+        if (error_.empty() && !remaining_.empty()) return "incomplete";
+        return error_;
+    }
+
+private:
+    feed::Bytes remaining_;
+    std::string_view error_;
+    std::uint64_t records_ = 0;
+    std::size_t matched_ = 0;
 };
 
 // Exact nearest-rank selection after the socket is drained. No sorting or

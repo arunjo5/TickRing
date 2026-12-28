@@ -1,4 +1,5 @@
 #include "itch/decode.hpp"
+#include "reference.hpp"
 
 #include <algorithm>
 #include <array>
@@ -38,6 +39,7 @@ void test(char type, const char (&body)[N], Verify verify) {
     }
     std::copy_n(body, N - 1, wire.begin() + 11);
 
+    const auto expected = reference::decode(std::as_bytes(wire));
     int calls = 0;
     const auto result = itch::decode(std::as_bytes(wire), [&](const auto& message) {
         ++calls;
@@ -47,6 +49,9 @@ void test(char type, const char (&body)[N], Verify verify) {
         check(message.header.timestamp_ns == 0x456789abcdefULL);
         if constexpr (std::is_invocable_v<Verify, decltype(message)>) {
             verify(message);
+            const auto* other = std::get_if<std::remove_cvref_t<decltype(message)>>(&expected);
+            check(other && *other == message);
+            verify(*other);
         } else {
             check(false);
         }

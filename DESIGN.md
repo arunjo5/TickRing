@@ -34,7 +34,7 @@ The December 30, 2019 sample contained 8,251,407,909 uncompressed bytes across 2
 ### Recheck memory safety
 
 ```sh
-cmake -S . -B build-sanitize -G Ninja -DCMAKE_BUILD_TYPE=Debug \\
+cmake -S . -B build-sanitize -G Ninja -DCMAKE_BUILD_TYPE=Debug \
   -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -Werror"
 cmake --build build-sanitize
 ctest --test-dir build-sanitize --output-on-failure
@@ -56,6 +56,55 @@ CPP
 nm -uC build/probe.o
 objdump -drC build/probe.o
 ```
+
+## Independent verification
+
+Run `./scripts/verify-day.sh --both` on Linux with the [AF_XDP dependencies](#af_xdp-receiver). It builds both receivers, runs the tests, checks the pinned download and replays one decompressed file through each path. Both runs use multicast over private veth links, software checksums, a 1,472-byte UDP payload limit and the same input order. The full day runs at a requested five million messages/s. The one-second closing slice uses exchange timestamps. Set `TX_CPU` and `RX_CPU` to pin the sender and receiver.
+
+### What counts as a match
+
+Both receivers share the fast decoder. Agreement between them alone would miss a common decoding error. In `--verify` mode the [second decoder](src/reference.cpp) reads the original file, while the fast decoder reads the network packet. The reference uses the ITCH specification's literal sizes and offsets, assembles unsigned integers one byte at a time and initializes fields by name. It shares only the [host value types](include/itch/messages.hpp) with the production decoder. It has its own file framing and timestamp checks. It does not use the production size table, cursor, header loads or packetizer.
+
+Before binding, the receiver checks the selected reference prefix, including timestamp order. For each delivered sequence the [verification callback](src/receive/sinks.hpp) checks the file length prefix and exact payload bytes, compares the independently decoded type and every named field, then reconstructs the wire bytes. C++ member equality ignores object padding and includes every byte of fixed-width text. Verification stores one reference message at a time. Latency and throughput runs never map the reference or invoke this decoder.
+
+`reference_messages` and `matched_prefix_bytes` stop at the first disagreement. A failed prefix reports a one-based `reference_first_unmatched` and a `reference_error`. The handler keeps accounting for subsequent packets. A completely matched prefix can still fail the session, for example when the handler suppressed a duplicate. The script requires both paths to cover the entire file and compares their verified counts, data packet totals and type counts.
+
+### Fault coverage
+
+An [independent Python sender](tests/xdp_test.py) sends the same five messages in three data packets to each receiver. These messages cover the five types absent from the pinned day (`W`, `h`, `N`, `B`, `O`). Each case checks exact counters and process status.
+
+| Input | Expected outcome |
+| --- | --- |
+| All three packets in order | All five records and 130 bytes match |
+| Drop the middle packet | One gap, two missing, first unmatched sequence 3 |
+| Repeat the middle packet | Two duplicates, all five unique records match, run fails |
+| Deliver the last packet before the middle | Two late arrivals, zero unresolved holes, two undelivered messages, no published percentiles |
+| Lose the tail and every end marker | One missing message and incomplete reference at sequence 5 |
+| Flip one match-number bit in the middle packet | Valid framing and no gaps, payload mismatch at sequence 4 |
+
+The [handler test](tests/handler_test.cpp) enumerates 65,536 four-packet histories followed by an end marker. At each step it compares the range tracker against an independent bitmap and checks every delivered span and sequence. The [decoder tests](tests/bounds_test.cpp) also flip each of the 5,368 non-type bits across one record of each layout. Each flip must change the reference value, and both decoders must still agree. A [negative control](tests/reference_test.cpp) swaps the two order references in a decoded Replace while keeping the packet bytes intact. The verifier must reject the fields and retain the original error on retry.
+
+### Verification cost and limits
+
+Development checks used the 4-vCPU, 12 GiB ARM64 Lima VM on an Apple M5 Pro, Ubuntu 24.04.5, Linux 6.8.0-155-generic and GCC 13.3 Release. Both paths used multicast veth with MTU 1,500, sender batch 32 on CPU 2 and polling batch eight on CPU 3. UDP used no XDP for verification. AF_XDP used native XDP on queue 0 in copy mode.
+
+| Verified independently on each path | Data packets | Messages | Matching file bytes |
+| --- | ---: | ---: | ---: |
+| Full day at a requested 5 million messages/s | 5,746,639 | 268,744,780 | 8,251,407,909 |
+| 16:00:00 at exchange speed | 1,010,803 | 1,013,496 | 22,354,929 |
+
+Both receivers also verified the entire day at a requested 20 million messages/s. The UDP run at five million messages/s incurred one major receiver fault. Both closing verification runs exceeded the benchmark lateness allowance. These checks establish correctness only.
+
+Separate per-process `perf record -e cpu-clock -F 997` profiles replayed the first 50 million messages at 20 million/s in verification mode, the same prefix unpaced in throughput mode, and the closing burst at exchange speed in latency mode. The reference routines accounted for 436 of 3,017 UDP samples and 432 of 3,004 AF_XDP samples in verification, including startup. They appeared in zero of 4,563 throughput and latency samples combined. In each optimized receiver, `objdump -dC` showed all 23 calls to `reference::decode` inside verification code. During the closing profiles, UDP spent 19.75% of samples in `el0_svc` and 14.84% in `recvmmsg`. Two vDSO instructions accounted for 86.37% of AF_XDP samples while polling and reading the clock.
+
+For a regression check against `6e935cf`, we disabled verification and ran the full day with `--max` in A B B A build order, reversing path order on each pass. The sender binary and XDP instruction sections matched byte for byte between builds. One low AF_XDP result prompted a second A B B A run on that path. The table includes all trials in millions of completed messages/s with zero drops or major faults.
+
+| Path | Stage 4 runs | Stage 5 runs | Stage 4 median | Stage 5 median |
+| --- | --- | --- | ---: | ---: |
+| UDP | 39.60, 39.92 | 39.56, 40.34 | 39.76 | 39.95 |
+| AF_XDP | 59.62, 58.56, 56.63, 58.37 | 59.46, 51.65, 56.27, 58.38 | 58.47 | 57.32 |
+
+The AF_XDP median fell. The slowest trial also had the slowest sender rate, 189,048,240 empty polls and no backlog at final send return. These VM observations leave the receiver ceiling unresolved. In separate closing latency checks with threaded NAPI on CPU 1 and the common XDP clock, all 16 runs decoded every message, but four Stage 4 and five Stage 5 runs missed the pacing budget. We draw no tail latency conclusion from those runs.
 
 ## MoldUDP64 replay
 
@@ -181,7 +230,7 @@ One thread owns one socket, the sequence tracker and the decoded output. Reorder
 
 | Receiver arguments | Work performed |
 | --- | --- |
-| `--verify FILE` | Compare the first N reference records by sequence, length and raw bytes. Reconstruct each decoded payload independently. The reference is mapped and checked before bind. |
+| `--verify FILE` | Compare the first N reference records by sequence, length, bytes and independently decoded fields. Reconstruct each decoded payload. The reference is mapped and checked before bind. |
 | No extra flags | Materialize every field using the same compiler barrier as the CPU probe. No reference input or per-message timestamp reads. |
 | `--latency` | Materialize every field, then read the clock for each decoded message before updating type counts. The receiver stores one 64-bit interval per expected message in memory allocated before bind. |
 

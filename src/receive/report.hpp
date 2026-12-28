@@ -40,8 +40,13 @@ bool report(const Options& o, const feed::Handler& handler, Sink& sink,
         if (handler.by_type[i]) std::cout << "type_" << static_cast<char>(i) << ' ' << handler.by_type[i] << '\n';
     }
     if constexpr (std::is_same_v<Sink, Verify>) {
-        std::cout << "matched_prefix_bytes " << sink.matched << '\n';
-        ok = ok && !sink.failed && sink.remaining.empty();
+        std::cout << "matched_prefix_bytes " << sink.matched()
+                  << "\nreference_messages " << sink.records() << '\n';
+        if (const auto error = sink.error(); !error.empty()) {
+            std::cout << "reference_error " << error
+                      << "\nreference_first_unmatched " << sink.records() + 1 << '\n';
+            ok = false;
+        }
     }
     if constexpr (requires { sink.complete(); }) {
         sink.report(ok);

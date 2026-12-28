@@ -7,8 +7,7 @@ int main(int argc, char** argv) try {
     };
     if (o.verify) {
         const replay::File file(o.verify);
-        const auto source = replay::inspect(file.bytes(), replay::mtu_payload, o.expected);
-        udp::Verify sink{source.bytes};
+        udp::Verify sink(file.bytes(), o.expected);
         return run(sink) ? 0 : 1;
     }
     if (o.latency) {
