@@ -82,6 +82,8 @@ An [independent Python sender](tests/xdp_test.py) sends the same five messages i
 | Lose the tail and every end marker | One missing message and incomplete reference at sequence 5 |
 | Flip one match-number bit in the middle packet | Valid framing and no gaps, payload mismatch at sequence 4 |
 
+The [live tests](tests/xdp_test.py) also pause each consumer and overflow a small receive queue. With one message per datagram, the sequence deficit must equal the UDP socket drop count or the AF_XDP ring-full count. A subsequent good packet exposes socket drops that would otherwise lack a reporting opportunity. A separate stale-checksum fixture flips a bit after constructing the UDP checksum. It must leave one hole and one checksum error in the appropriate path. An end marker with a sequence below the known final sequence now fails validation before closing the tracker, so later data is still counted.
+
 The [handler test](tests/handler_test.cpp) enumerates 65,536 four-packet histories followed by an end marker. At each step it compares the range tracker against an independent bitmap and checks every delivered span and sequence. The [decoder tests](tests/bounds_test.cpp) also flip each of the 5,368 non-type bits across one record of each layout. Each flip must change the reference value, and both decoders must still agree. A [negative control](tests/reference_test.cpp) swaps the two order references in a decoded Replace while keeping the packet bytes intact. The verifier must reject the fields and retain the original error on retry.
 
 ### Verification cost and limits
@@ -422,3 +424,76 @@ With 4 KiB frames and the packed sender, a second A B B A experiment repeated tw
 These tests used polling eight with default veth scheduling. The closing runs missed the pacing criterion. The smaller pool saves 63.75 MiB with a small observed throughput decrease and no clear latency advantage. The zero-copy pool remains unchanged until tested with a physical NIC.
 
 With the smaller pool, a separate full-day AF_XDP verification at a requested 20 million messages/s matched every byte. One final instrumented replay with NAPI on CPU 1 recorded 268,744,780 valid intervals at 19,999,994 messages/s with 1,183 sends over 100 µs late. Its p50 / p99 / p99.9 were 4,457 / 20,497 / 39,161 ns. This was an unpaired regression check. The variation from the earlier tails is another reason to repeat on the target NIC.
+
+## Benchmark protocol
+
+Run `./scripts/verify-day.sh --benchmark build/trials --napi-cpu 1` from the repository root. Use a fresh results directory. This builds, tests and verifies both paths before running the [paired sweep](bench/compare.py). The measurement process uses an uncompressed input. Decompression, hashing, packet planning, reference decoding and report generation are outside the clocks.
+
+For repeated experiments on an already verified file, the following runs only the sweep. The command checks the SHA-256 of the entire uncompressed day before taking any slice. Use `--host` to identify hardware hidden by a VM.
+
+```sh
+./bench/compare.py build/day.itch build/trials --napi-cpu 1 --host "Apple M5 Pro, Lima, 12 GiB"
+```
+
+- **Order.** Each workload gets one unscored warm-up per path followed by UDP, AF_XDP, AF_XDP, UDP. The starting path alternates between workloads. Increase `--rounds` in pairs. Each trial uses a fresh namespace pair, the same software checksum policy and one sender and receiver, pinned to different CPUs. Both paths use the same packet plan and polling parameters. A warm-up must deliver the whole stream cleanly.
+- **Latency.** The [shared timestamp](#paired-measurements) starts at XDP ingress and ends when an individual decoded message is materialized. An entire datagram shares one arrival time. This includes waiting for earlier messages in the packet and excludes time before XDP runs. The regular, opening and closing slices use exchange offsets at original speed. The packed day uses `--latency-rate 10000000`. A slower replay can change queueing even with the same input. All four workloads have their own results.
+- **Distribution.** The receiver writes one 64-bit interval per message into preallocated memory. Once drained and detached, it selects exact nearest ranks, then counts the same samples into 976 fixed bins. `latency_bin_ns lo hi count` has inclusive bounds. Empty bins are omitted. Width starts at 1 ns and doubles at 32 ns and each subsequent power of two. The scorer checks the counts, bounds and the bin containing each rank. It reports medians of per-trial percentiles only when both arms pass every trial. It never pools samples across runs.
+- **Rate.** Disable per-message clocks. UDP runs with XDP detached. AF_XDP uses native redirect and copy mode. Test all specified rates, including rates above a failure, to reveal nonmonotonic results. For each path, the summary pairs the highest target passing every repetition with the slowest measured completion rate at that target. A lower point with loss, backlog or invalid receiver evidence blocks a higher claim. A lower point that failed only on pacing is inconclusive. This gives a repeatable point on a finite grid. The receiver ceiling can remain unknown, especially when the sender falls behind.
+- **Eligibility.** Require successful exits, matching sender and receiver packet and control totals, the expected message count, zero loss or transport errors, valid timestamps in timed runs and zero major faults in the measured regions. At most 1% of data packets may return from the send call more than 100 µs late. This tests userspace dispatch and cannot establish precise wire pacing. All packets in a batched call use its return time. The send duration must stay within 0.1% of the schedule. Also reject a worst send delay exceeding the larger of 1 ms and 0.1% of the scheduled duration. This catches a stall followed by a catch-up burst even if the average rate recovers. For throughput the same budget also covers any backlog. Completed rate is the message count divided by the time from sender start until the later of last send return and the receiver batch containing the final decode. This calculation requires the same host monotonic clock.
+- **Evidence.** `manifest.json` and `cpu.txt` describe the machine, settings and binary hashes. Each log contains both endpoints' raw counters. `trials.jsonl` records the commands, exit status, actual rates and failure reasons. Trial zero is the warm-up. `summary.json` contains only eligible comparisons, with null for a withheld comparison. A failed trial produces a nonzero sweep exit even when other points pass. Endpoint diffs go to stderr so repeated context lines cannot corrupt the counter stream. Rechecking the executable and harness hashes at the end detects changes before publishing a summary. Inspect sender lateness before interpreting a failed rate as receiver loss.
+
+**Tail eligibility.** A 1% late-packet allowance can swamp a 0.1% tail. The final scorer also withholds p99 if any scored trial exceeds 1,000 late packets per million, and p99.9 above 100 per million. These screening thresholds leave a factor of ten relative to each tail. They use packet counts, while latency uses message counts. Packet sizes vary and a burst can affect subsequent packets, so passing does not guarantee an undistorted tail. Raw histograms and per-run ranks remain available for diagnosis.
+
+Use `--limit 20000000` for a short fixed-rate prefix. This leaves the exchange slices intact. Use an empty `--rates` or `--latency` list to skip that part. Set `--batch` and `--wait` for both receivers and vary `--rcvbuf` and `--ring-size` separately. Repeat the same grid for both paths when tuning. The [earlier blocking results](#sender-and-measurement-follow-up) are a reason to include batch one and blocking waits alongside polling before making a capacity claim.
+
+### Development measurements
+
+The following sweep, regression checks and profiles used an Apple M5 Pro with a 4-vCPU, 12 GiB ARM64 Lima guest, Ubuntu 24.04.5, Linux 6.8.0-155-generic, GCC 13.3 Release, libxdp 1.4.2 and libbpf 1.3.0. The link was multicast veth, MTU 1,500, software checksums and no segmentation. TX used CPU 2 and batches up to 32. RX polled on CPU 3 in batches up to eight. The socket reported 32 MiB. AF_XDP used queue 0 with 16,384 RX slots, native XDP and copy mode. For latency only, both paths used native XDP with threaded NAPI on CPU 1. These are VM diagnostics.
+
+The first sweep used two scored trials per path after warm-up. We tightened the worst-stall and tail checks after review and applied them to all 60 saved trials. The revised checks preserved the rate decisions, excluded the opening pair and withheld all p99 and p99.9 comparisons. The table shows **individual diagnostic readings** in ns from the two complete fixed-rate days per path, in execution order. The target was 10M messages/s. Each row has 268,744,780 measured intervals.
+
+| Path | p50 | Raw p99 | Raw p99.9 | Packets over 100 µs late / 5,746,639 |
+| --- | ---: | ---: | ---: | ---: |
+| AF_XDP | 2,875 | 19,083 | 91,666 | 2,340 |
+| UDP | 3,708 | 21,750 | 261,290 | 15,795 |
+| UDP | 3,584 | 21,041 | 116,291 | 4,939 |
+| AF_XDP | 2,875 | 9,750 | 54,500 | 1,315 |
+
+The regular slice had 2 late packets on one UDP trial and 530 on the corresponding AF_XDP trial out of 60,889. An opening trial had a 1,868,014 ns sender stall. Three of four closing trials exceeded the 1% lateness limit. On veth, waiting in the peer ring before XDP is invisible, while batching after XDP is included. Work done by the two paths can change when the next packet reaches the hook. These observations do not establish a physical arrival-to-decode ranking.
+
+For throughput, the polling sweep delivered every message without a gap at every requested rate. The sender missed the schedule before either receiver showed loss. At the highest eligible targets, the slowest completed runs were **19,999,997.02 messages/s at 20M requested** for UDP and **29,999,987.04 at 30M requested** for AF_XDP. Every scored trial drained within 458 ns of the last send return or had already finished. The sender CPU can also execute peer receive work on veth, so the two schedules stressed it differently. These are end-to-end observations with unresolved receiver ceilings.
+
+We repeated the four higher targets with blocking receives and one packet per call, the earlier high-throughput UDP configuration. Both paths again delivered every message. Neither met the pacing budget at 30M, 40M, 50M or 60M messages/s. The longest final drain was 26,626 ns. The blocking run used the final eligibility rules from the start.
+
+```sh
+./scripts/verify-day.sh --benchmark build/block --wait block --batch 1 --napi-cpu 1 \
+    --latency open close --rates 30000000 40000000 50000000 60000000
+```
+
+A separate negative control requested a 4 KiB UDP receive buffer and replayed a 20M-message prefix at targets of 40M and 60M messages/s. All six UDP trials including warm-ups reported real drops. In one trial, 1,068 dropped datagrams accounted for 48,704 missing messages. The sweep still completed all twelve trials across the two paths and retained the failed reports.
+
+For the A B B A check against `e180b14`, we reversed transport order each pass and sent the first 50M messages with `--max`. Median completed throughput moved from 40.89 to 39.76 million messages/s on UDP and from 58.49 to 58.97 on AF_XDP. All eight runs completed without loss. Seven of 16 opening and closing latency trials exceeded the original 1% late-packet budget. One new UDP opening run recorded p99 of 2,414,300 ns and p99.9 of 8,083,389 ns despite meeting that budget. These results leave the UDP slowdown unresolved. The histogram adds an offline read of the interval array without modifying the per-message callback.
+
+## Kernel profiling
+
+[KernelLens](https://github.com/arunjo5/KernelLens) reports scheduling and block I/O waits. Use separate CPU profiles for network stack work. With the release tracer built, kernel BTF available and Linux perf installed, run the following on the verified input from the same build.
+
+```sh
+export KERNELLENS=/path/to/KernelLens/build/latency-tracer
+./bench/profile.sh build/day.itch 50000000 build/profile-packed --rate 20000000 --limit 50000000
+dd if=build/day.itch of=build/close.itch bs=1M skip=8181969927B count=22354929B status=none
+./bench/profile.sh build/close.itch 1013496 build/profile-close --speed 1
+```
+
+The [profile driver](bench/profile.sh) runs one tool at a time, on one path at a time, with decode timing disabled. Each replay is marked unscored. KernelLens attaches to the ready receiver PID before the sender starts. Its window includes waiting for source preparation and the end-marker drain. After exit the script checks the final cumulative snapshot, histogram totals and probe errors. Perf samples CPU time at 997 Hz and splits reports by task, from send start through final send return or the last decode batch, respectively. A veth peer can run receive work in sender context. Neither task report includes all independent kernel workers. Sample counts do not measure wall-clock packet latency.
+
+Under the [VM configuration above](#development-measurements), these were receiver samples from separate perf trials. UDP used ordinary sockets. AF_XDP used native copy mode. KernelLens at `d2162ce` traced separate replays of the same inputs.
+
+| Input and path | Kernel samples / all | KernelLens scheduler waits | Total wait, ns | Max wait, ns |
+| --- | ---: | ---: | ---: | ---: |
+| First 50M at requested 20M/s, UDP | 1,598 / 2,493 | 8 | 192,624 | 66,166 |
+| First 50M at requested 20M/s, AF_XDP | 2 / 2,492 | 8 | 27,668 | 5,459 |
+| Close at original speed, UDP | 792 / 997 | 3 | 30,999 | 20,625 |
+| Close at original speed, AF_XDP | 1 / 997 | 6 | 20,666 | 7,833 |
+
+In the packed run, UDP receiver samples included ARM64 syscall entry (`el0_svc`, 499), checksumming (`do_csum`, 127), copying iovecs from userspace (45), UDP dequeue (`__skb_recv_udp`, 42) and copying data to userspace (27). The userspace `recvmmsg` wrapper accounted for another 366. Busy polling includes empty calls. On AF_XDP, 1,886 samples were in the vDSO and the receiver recorded 135,200,410 empty polls. This points to clock reads during polling as a cost to investigate under sustained load. All four KernelLens trials recorded zero block I/O samples. Closing replay missed its pacing budget in every profiling run, so these profiles describe the observed load only.

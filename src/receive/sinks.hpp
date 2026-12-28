@@ -5,9 +5,13 @@
 #include "feed/handler.hpp"
 
 #include <algorithm>
+#include <array>
+#include <bit>
+#include <cstdint>
 #include <cstring>
 #include <ctime>
 #include <iostream>
+#include <span>
 #include <string_view>
 #include <type_traits>
 #include <vector>
@@ -78,6 +82,25 @@ private:
     std::size_t matched_ = 0;
 };
 
+// One bin per nanosecond through 31 ns. Each doubling after that adds
+// 16 equal bins, keeping the leading one and the next four bits of each
+// sample. Inclusive bounds also represent the bin ending at UINT64_MAX.
+inline void write_latency_histogram(std::ostream& out, std::span<const std::uint64_t> samples) {
+    std::array<std::uint64_t, 32 + (64 - 5) * 16> counts{};
+    for (const auto ns : samples) {
+        const auto bits = static_cast<unsigned>(std::bit_width(ns));
+        const auto shift = bits > 5 ? bits - 5 : 0;
+        ++counts[16 * shift + (ns >> shift)];
+    }
+    for (std::size_t i = 0; i < counts.size(); ++i) {
+        if (!counts[i]) continue;
+        const auto shift = i < 32 ? 0 : i / 16 - 1;
+        const auto lo = static_cast<std::uint64_t>(i - 16 * shift) << shift;
+        const auto hi = lo + ((std::uint64_t{1} << shift) - 1);
+        out << "latency_bin_ns " << lo << ' ' << hi << ' ' << counts[i] << '\n';
+    }
+}
+
 // Exact nearest-rank selection after the socket is drained. No sorting or
 // allocation during reception. Each message inherits its datagram's RX time.
 template<clockid_t ClockId>
@@ -118,6 +141,7 @@ public:
         };
         std::cout << "p50_ns " << percentile(500) << "\np99_ns " << percentile(990)
                   << "\np999_ns " << percentile(999) << '\n';
+        write_latency_histogram(std::cout, samples_);
     }
 
 private:

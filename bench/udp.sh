@@ -91,9 +91,12 @@ for workload in "${workloads[@]}"; do
                 if [[ $label == RUN ]]; then budget=${MAX_LATE_PPM:-10000}; fi
             fi
         fi
+        rcvbuf=
+        if [[ $path != xdp ]]; then rcvbuf=${RX_RCVBUF:-}; fi
         echo "$label $workload $kind $batch"
         if ! sudo env BUILD_DIR="$build" TX_CPU="${TX_CPU:-2}" RX_CPU="${RX_CPU:-3}" \
             RX_PATH="$path" TX_CHECKSUM="$checksum" XDP_RING="${XDP_RING:-}" \
+            XDP_MODE="${XDP_MODE:-native}" XDP_BIND="${XDP_BIND:-copy}" RX_RCVBUF="$rcvbuf" \
             NAPI_CPU="$napi" MAX_LATE_PPM="$budget" \
             RX_EXPECT="$expected" RX_BATCH="$batch" RX_WAIT="$wait_mode" RX_MODE="$mode" \
             "$root/scripts/replay-netns.sh" "$file" "${args[@]}" 2>&1; then

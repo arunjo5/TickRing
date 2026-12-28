@@ -5,12 +5,17 @@ cd "$(dirname "$0")/.."
 paths=(udp)
 checksum=default
 cmake_args=()
+benchmark=()
+if [[ ${1:-} == --benchmark && $# -ge 2 ]]; then
+    benchmark=("${@:2}")
+    set -- --both
+fi
 if [[ $# == 1 && ( $1 == --xdp || $1 == --both ) ]]; then
     paths=(xdp)
     if [[ $1 == --both ]]; then paths=(udp xdp); checksum=software; fi
     cmake_args=(-DTICKRING_XDP=ON)
 elif (( $# > 2 )) || [[ $# -ge 1 && $1 != --network && $1 != --udp ]] || [[ $# == 2 && $2 != --gso ]]; then
-    echo "usage: $0 [--network [--gso] | --udp [--gso] | --xdp | --both]" >&2
+    echo "usage: $0 [--network [--gso] | --udp [--gso] | --xdp | --both | --benchmark NEW_DIR [options]]" >&2
     exit 2
 fi
 
@@ -52,9 +57,12 @@ diff -u results/12302019.txt "$build/12302019.txt"
 if (( $# )); then
     extra=("${@:2}")
     run_network() {
-        local label=$1 mode=$2 expected=$3
+        local label=$1 mode=$2 expected=$3 rcvbuf=
+        if [[ $path == udp ]]; then rcvbuf=${RX_RCVBUF:-}; fi
         sudo env BUILD_DIR="$build" TX_CPU="${TX_CPU:-}" RX_CPU="${RX_CPU:-}" \
             RX_PATH="$path" TX_CHECKSUM="$checksum" RX_MODE="$mode" RX_EXPECT="$expected" \
+            XDP_MODE="${XDP_MODE:-native}" XDP_BIND="${XDP_BIND:-copy}" XDP_RING="${XDP_RING:-}" \
+            RX_RCVBUF="$rcvbuf" \
             RX_WAIT="${RX_WAIT:-}" RX_BATCH="${RX_BATCH:-}" \
             ./scripts/replay-netns.sh "$work/$label.itch" "${@:4}" "${extra[@]}" | tee "$build/$name-$label.txt"
         if [[ $mode == verify ]]; then
@@ -88,5 +96,8 @@ if (( $# )); then
             diff -u <(grep -E "$fields" "$build/udp-$label.txt") <(grep -E "$fields" "$build/xdp-$label.txt")
         done
         echo "UDP and AF_XDP matched the reference for the full day and closing burst"
+        if (( ${#benchmark[@]} )); then
+            python3 bench/compare.py "$work/day.itch" "${benchmark[@]}" --build "$build"
+        fi
     fi
 fi

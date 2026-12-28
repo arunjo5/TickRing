@@ -8,6 +8,13 @@
 
 namespace mold {
 
+// An end marker must name the known end of the replay. A shorter
+// session would close the tracker before the remaining packets arrive.
+[[nodiscard]] inline bool within_replay(const Header& header, std::uint64_t final) noexcept {
+    if (header.count == end_of_session) return header.sequence == final;
+    return header.sequence <= final && header.count <= final - header.sequence;
+}
+
 enum class Observation { in_order, gap, late, duplicate, overlap, wrong_session, invalid };
 
 // One replay session, numbered from message 1. Track the next sequence above

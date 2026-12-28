@@ -69,6 +69,7 @@ if(BUILD_TESTING)
         add_test(NAME latency COMMAND latency_test)
 
         find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        add_test(NAME compare COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/compare_test.py)
         add_test(NAME replay COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/replay_test.py
                  $<TARGET_FILE:itch-replay> $<TARGET_FILE:mold-check>)
         add_test(NAME udp COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/udp_test.py

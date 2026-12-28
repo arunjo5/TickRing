@@ -3,10 +3,13 @@
 import json
 import os
 import select
+import signal
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
@@ -14,11 +17,12 @@ TX = f"tickring-test-tx-{os.getpid()}"
 RX = f"tickring-test-rx-{os.getpid()}"
 ADDRESS = "192.0.2.2"
 
-# These peers run in separate network namespaces and use only ordinary UDP.
+# Only the stale-checksum fixture supplies its own UDP header.
 SEND = """
 import socket, sys
-with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
-    for packet in sys.argv[3:]:
+kind = socket.SOCK_RAW if sys.argv[3] == "raw" else socket.SOCK_DGRAM
+with socket.socket(socket.AF_INET, kind, socket.IPPROTO_UDP) as peer:
+    for packet in sys.argv[4:]:
         peer.sendto(bytes.fromhex(packet), (sys.argv[1], int(sys.argv[2])))
 """
 LISTEN = """
@@ -31,9 +35,25 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
 """
 
 
-def send(port, packets):
+def send(port, packets, *, raw=False):
     subprocess.run(["ip", "netns", "exec", TX, sys.executable, "-c", SEND, ADDRESS,
-                    str(port), *(p.hex() for p in packets)], check=True, timeout=4)
+                    str(port), "raw" if raw else "udp", *(p.hex() for p in packets)], check=True, timeout=4)
+
+
+def overflow_queue(proc, packets):
+    # Pause only the consumer. The kernel continues to fill the queue.
+    proc.send_signal(signal.SIGSTOP)
+    try:
+        _, status = os.waitpid(proc.pid, os.WUNTRACED)
+        assert os.WIFSTOPPED(status)
+        send(18000, packets[:-2])
+        time.sleep(0.05)
+    finally:
+        proc.send_signal(signal.SIGCONT)
+    # Drain before the final data record and EOS. SO_RXQ_OVFL reports
+    # the cumulative drop count only on a subsequent successful enqueue.
+    time.sleep(0.05)
+    send(18000, packets[-2:])
 
 
 @contextmanager
@@ -54,7 +74,8 @@ def attached():
     return json.loads(link)[0].get("xdp")
 
 
-def check(binary, packets, *options, expected=3, timeout_ms=5000, reject=False, **counters):
+def check(binary, packets, *options, expected=3, timeout_ms=5000, reject=False,
+          overflow=False, raw=False, **counters):
     xdp = binary.name == "xdp-recv"
     cmd = ["ip", "netns", "exec", RX, binary]
     if xdp:
@@ -76,14 +97,18 @@ def check(binary, packets, *options, expected=3, timeout_ms=5000, reject=False, 
                          "ready") as listener:
                 send(18001, [b"pass"])
                 assert listener.wait(timeout=4) == 0, "unrelated UDP did not pass"
-        send(18000, packets)
+        if overflow:
+            overflow_queue(proc, packets)
+        else:
+            send(18000, packets, raw=raw)
         # readline() can already have buffered counters following "ready".
         proc.wait(timeout=7)
         out = proc.stdout.read()
     assert not attached(), "receiver left XDP attached"
     assert proc.returncode == int(reject), (cmd, proc.returncode, out)
     if reject:
-        assert not any(label in out for label in ("p50_ns ", "p99_ns ", "p999_ns ", "last_decode_batch_ns ")), out
+        assert not any(label in out for label in (
+            "p50_ns ", "p99_ns ", "p999_ns ", "latency_bin_ns ", "last_decode_batch_ns ")), out
     if xdp:
         counters.update(xdp_mode="generic" if "generic" in options else "native",
                         xdp_action="pass" if "--udp" in options else "redirect",
@@ -92,11 +117,61 @@ def check(binary, packets, *options, expected=3, timeout_ms=5000, reject=False, 
         if "--udp" not in options:
             ring = int(options[options.index("--ring-size") + 1]) if "--ring-size" in options else 16384
             counters.update(bind_mode="copy", umem_bytes=(ring + 64) * 4096, rx_dropped=0, rx_invalid_descs=0,
-                            rx_ring_full=0, rx_fill_ring_empty_descs=0, checksum_errors=0)
+                            rx_ring_full=0, rx_fill_ring_empty_descs=0)
+            counters.setdefault("checksum_errors", 0)
     else:
         counters.update(socket_drops=0, truncated=0, control_truncated=0)
+    if overflow:
+        # One record per datagram. Socket capacity varies across kernels,
+        # so compare actual transport losses with the sequence tracker.
+        label = "rx_ring_full" if xdp else "socket_drops"
+        drops = int(next(line.split()[1] for line in out.splitlines() if line.startswith(label + " ")))
+        assert 0 < drops < expected - 1, out
+        counters[label] = drops
+        counters.update(missing=drops, undelivered=drops, messages=expected - drops,
+                        latency_samples=expected - drops)
     for key, value in counters.items():
         assert f"{key} {value}" in out.splitlines(), (cmd, key, value, out)
+
+
+def test_transport(build):
+    def packet(seq):
+        return struct.pack("!10sQHHcHH6sc", b"TICKRING01", seq, 1, 12, b"S", 0, seq, bytes(6), b"S")
+
+    def end(seq):
+        return struct.pack("!10sQH", b"TICKRING01", seq, 0xFFFF)
+
+    def udp(payload):
+        # All fixture lengths are even. Compute the checksum independently
+        # over the IPv4 pseudoheader, UDP header and unmodified payload.
+        length = 8 + len(payload)
+        pseudo = struct.pack("!4s4sBBH", socket.inet_aton("192.0.2.1"), socket.inet_aton(ADDRESS),
+                             0, socket.IPPROTO_UDP, length)
+        header = struct.pack("!HHHH", 17000, 18000, length, 0)
+        total = sum(word for word, in struct.iter_unpack("!H", pseudo + header + payload))
+        while total > 0xFFFF:
+            total = (total >> 16) + (total & 0xFFFF)
+        return header[:6] + struct.pack("!H", (0xFFFF - total) or 0xFFFF) + payload
+
+    def udp_checksum_errors():
+        snmp = subprocess.check_output(["ip", "netns", "exec", RX, "cat", "/proc/net/snmp"], text=True)
+        names, values = [line.split() for line in snmp.splitlines() if line.startswith("Udp:")]
+        return int(values[names.index("InCsumErrors")])
+
+    burst = [packet(seq) for seq in range(1, 194)] + [end(194)]
+    stale = [udp(p) for p in (packet(1), packet(2), packet(3), end(4))]
+    stale[1] = stale[1][:-1] + bytes([stale[1][-1] ^ 1])
+    for binary in (build / "udp-recv", build / "xdp-recv"):
+        xdp = binary.name == "xdp-recv"
+        options = ("--ring-size", "64") if xdp else ("--rcvbuf", "8192")
+        check(binary, burst, *options, expected=193, reject=True, overflow=True, gaps=1,
+              late=0, duplicates=0, malformed=0, timestamp_errors=0, end_of_session=1)
+        before = udp_checksum_errors()
+        check(binary, stale, reject=True, raw=True, gaps=1, missing=1, undelivered=1,
+              messages=2, latency_samples=2, timestamp_errors=0, end_of_session=1,
+              **({"checksum_errors": 1} if xdp else {}))
+        assert udp_checksum_errors() - before == (0 if xdp else 1)
+        print(f"{binary.name} passed receive queue overflow and UDP checksum checks")
 
 
 def test_faults(build, reference):
@@ -124,6 +199,12 @@ def test_faults(build, reference):
     reordered = [first, last, middle, end]
 
     for binary in (build / "udp-recv", build / "xdp-recv"):
+        device = ["listen"] if binary.name == "xdp-recv" else []
+        for flags in (["--latency", "--verify", reference], ["--verify", reference, "--latency"]):
+            invalid = subprocess.run(["ip", "netns", "exec", RX, binary, *device, ADDRESS, "18000",
+                                      "--expect", "5", *flags], capture_output=True, text=True, timeout=4)
+            assert invalid.returncode > 0 and "run --latency and --verify separately" in invalid.stderr
+
         def verify(packets, matched, *, reject=True, **overrides):
             counters = dict(gaps=0, missing=0, late=0, duplicates=0, undelivered=0,
                             malformed=0, errors=0, end_of_session=1)
@@ -136,6 +217,8 @@ def test_faults(build, reference):
         verify([first, last, end], 2, gaps=1, missing=2, undelivered=2,
                reference_error="sequence", reference_first_unmatched=3)
         verify([first, middle, middle, last, end], 5, duplicates=2)
+        early = header.pack(b"TICKRING01", 5, 0xFFFF)
+        verify([first, middle, early, last, end], 5, malformed=1, end_markers=1)
         # Late messages heal the gap but cannot be published out of order.
         verify(reordered, 2, gaps=1, late=2, undelivered=2,
                reference_error="sequence", reference_first_unmatched=3)
@@ -206,5 +289,6 @@ if __name__ == "__main__":
         subprocess.run(["ip", "netns", "exec", TX, "ethtool", "-K", "feed", "tx", "off"], check=True)
         build = Path(sys.argv[1]).resolve()
         test(build / "xdp-recv")
+        test_transport(build)
         with tempfile.TemporaryDirectory() as tmp:
             test_faults(build, Path(tmp) / "reference.itch")

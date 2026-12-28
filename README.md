@@ -12,13 +12,21 @@ These are Linux VM checks over virtual Ethernet. AF_XDP ran in native XDP **copy
 
 ## Run on Linux
 
-Use 64-bit Linux, GCC 13 or Clang 18, CMake 3.20+, Ninja, Python 3, Bash, curl, gzip, coreutils, diffutils, iproute2 and sudo. AF_XDP also needs a BPF-capable Clang, pkg-config, libbpf and libxdp development headers and ethtool. Allow 12 GB of free disk space.
+Use 64-bit Linux, GCC 13 or Clang 18, CMake 3.20+, Ninja, Python 3.10+, Bash, curl, gzip, coreutils, diffutils, iproute2, util-linux, procps and sudo. AF_XDP also needs a BPF-capable Clang, pkg-config, libbpf and libxdp development headers and ethtool. Allow 12 GB of free disk space.
 
 ```sh
 ./scripts/verify-day.sh --both
 ```
 
-This builds and tests both paths, injects loss, duplication, reordering and corruption, then replays the pinned day and closing burst in temporary network namespaces. Logs go to `build/{udp,xdp}-{day,close}.txt`. Use `--udp` or `--xdp` for a single path and the [paired benchmark](DESIGN.md#paired-measurements) for latency.
+This builds and tests both paths, injects faults and replays the pinned day and closing burst in temporary network namespaces. Logs go to `build/{udp,xdp}-{day,close}.txt`.
+
+To include the [paired latency and drop-free rate sweep](DESIGN.md#benchmark-protocol), use a new output directory on a machine with CPUs 1–3 available.
+
+```sh
+./scripts/verify-day.sh --benchmark build/trials --napi-cpu 1
+```
+
+Each trial retains both endpoints’ counters. The summary withholds latency comparisons if either path loses data or the sender misses its pacing budget. [KernelLens and perf](DESIGN.md#kernel-profiling) run separately.
 
 For tests without downloading data, run
 

@@ -31,8 +31,7 @@ public:
             ++malformed;
             return;
         }
-        const auto count = header->count == mold::end_of_session ? 0u : header->count;
-        if (header->sequence > final_ || count > final_ - header->sequence) {
+        if (!mold::within_replay(*header, final_)) {
             ++malformed;
             return;
         }

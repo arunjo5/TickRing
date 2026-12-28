@@ -82,6 +82,7 @@ def test(path):
     check(path, [first, first, last, end], reject=True, counter="duplicates 4")
     check(path, [first, last], reject=True)  # Missing terminal control.
     check(path, [first, HEADER.pack(SESSION, 5, 0xFFFF)], reject=True)  # Premature EOS.
+    check(path, [first, HEADER.pack(SESSION, 5, 0xFFFF), last, end], reject=True, counter="missing 0")
     check(path, [first, last, HEADER.pack(SESSION, 100, 0xFFFF), end],
           reject=True, counter="missing 0")  # Ignore bogus ranges outside the source.
     check(path, [HEADER.pack(custom, 1, 0), first, last, end], reject=True)

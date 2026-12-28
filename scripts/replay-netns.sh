@@ -34,6 +34,14 @@ done
 # without access to the reference except in the explicit verification run.
 mode=${RX_MODE:-check}
 path=${RX_PATH:-udp}
+profile=${TICKRING_PROFILE:-}
+if [[ -n $profile ]]; then
+    if [[ $mode != throughput || ! $profile =~ ^(kernellens|perf)$ ]]; then
+        echo "profiling requires a dedicated throughput run" >&2
+        exit 2
+    fi
+    echo "unscored_profile $profile"
+fi
 nic=listen
 if [[ -n ${NAPI_CPU:-} ]]; then
     if [[ ! $NAPI_CPU =~ ^[0-9]+$ || $mode != latency || $path == udp || ${XDP_MODE:-native} != native ]]; then
@@ -83,9 +91,15 @@ fi
 tmp=$(mktemp -d)
 tx="tickring-tx-$$"
 rx="tickring-rx-$$"
+tracer=
+checker=
 # Invoked by the EXIT trap.
 # shellcheck disable=SC2317
 cleanup() {
+    if [[ -n ${tracer:-} ]]; then
+        kill "$tracer" 2>/dev/null || true
+        wait "$tracer" 2>/dev/null || true
+    fi
     if [[ -n ${checker:-} ]]; then
         kill "$checker" 2>/dev/null || true
         wait "$checker" 2>/dev/null || true
@@ -144,12 +158,34 @@ if [[ -n ${NAPI_CPU:-} ]]; then
     taskset -pc "$NAPI_CPU" "$thread"
     echo "napi_cpu $NAPI_CPU"
 fi
+if [[ $profile == kernellens ]]; then
+    # Both ip netns exec and taskset must have exec'd the receiver in place.
+    [[ /proc/$checker/exe -ef ${rx_args[0]} ]] || { echo "unexpected receiver PID" >&2; exit 1; }
+    echo "receiver_pid $checker"
+    "${KERNELLENS:?}" --pid "$checker" --duration 0 --no-metrics \
+        --json-output "${TRACE_PREFIX:?}.jsonl" >"$TRACE_PREFIX.out" 2>"$TRACE_PREFIX.err" &
+    tracer=$!
+    deadline=$((SECONDS + 15))
+    until grep -qs "^READY pid=$checker " "$TRACE_PREFIX.err"; do
+        if ! kill -0 "$tracer" 2>/dev/null || (( SECONDS >= deadline )); then
+            echo "KernelLens failed to attach, see $TRACE_PREFIX.err" >&2
+            exit 1
+        fi
+        sleep 0.02
+    done
+fi
 echo '[sender]'
 ip netns exec "$tx" "${sender[@]}" "$build/itch-replay" "$file" "$group" "$port" \
     --interface 192.0.2.1 "$@" | tee "$tmp/send"
 rc=0
 wait "$checker" || rc=$?
 checker=
+if [[ $profile == kernellens ]]; then
+    # SIGTERM detaches the probes and flushes a final cumulative snapshot.
+    kill -TERM "$tracer" || rc=1
+    wait "$tracer" || rc=1
+    tracer=
+fi
 if [[ $mode == check ]]; then echo '[checker]'; else echo "[$mode]"; fi
 cat "$tmp/check"
 ip netns exec "$rx" grep '^Udp:' /proc/net/snmp
@@ -158,7 +194,7 @@ ip netns exec "$rx" grep '^Udp:' /proc/net/snmp
 totals() {
     grep -E '^(messages|data_packets|heartbeats|end_markers) ' "$1"
 }
-diff -u <(totals "$tmp/send") <(totals "$tmp/check") || rc=1
+diff -u <(totals "$tmp/send") <(totals "$tmp/check") >&2 || rc=1
 if [[ -n ${NAPI_CPU:-} ]]; then
     awk -v cpu="$NAPI_CPU" '
         $1 == "xdp_matched" { all = $2 }
@@ -182,7 +218,7 @@ if [[ -n ${MAX_LATE_PPM:-} ]]; then
 fi
 # The namespace endpoints share a monotonic clock. Count any backlog
 # remaining after the last send in the completed throughput measurement.
-if [[ $mode == throughput && $rc == 0 ]]; then
+if [[ $mode == throughput && $rc == 0 && -z $profile ]]; then
     awk '
         $1 == "messages" { count = $2 }
         $1 == "send_start_ns" { start = $2 }

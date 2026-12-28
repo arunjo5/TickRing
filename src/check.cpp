@@ -48,8 +48,7 @@ bool verify(int fd, const Options& o, const Source& source) {
         const auto expected = tracker.next();
         const auto ended = tracker.ended();
         const auto final_seq = source.messages + 1;
-        const auto count = header->count == mold::end_of_session ? 0u : header->count;
-        if (header->sequence > final_seq || count > final_seq - header->sequence) {
+        if (!mold::within_replay(*header, final_seq)) {
             fail("sequence outside source", expected, header->sequence);
             ++malformed;
             continue;
@@ -66,9 +65,6 @@ bool verify(int fd, const Options& o, const Source& source) {
             if (!ended) {
                 set_timeout(fd, 20);
                 expiry = now + 20ms;
-            }
-            if (header->sequence != source.messages + 1) {
-                fail("incorrect end of session", source.messages + 1, header->sequence);
             }
             continue;
         }
