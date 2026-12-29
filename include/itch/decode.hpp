@@ -63,20 +63,12 @@ struct Layout {
 };
 
 // The decoder and the replay length table share a single field list per type.
-constexpr auto visit_layout(unsigned char type, auto visit, auto unknown) {
+constexpr auto visit_other_layout(unsigned char type, auto visit, auto unknown) {
     using u32 = std::uint32_t;
     using u64 = std::uint64_t;
     using Subtype = std::array<char, 2>;
     using Reason = std::array<char, 4>;
 
-    // Add and delete together account for most of the sample. Give both
-    // direct branches before dispatching the less frequent types.
-    if (type == AddOrder::type) {
-        return visit(Layout<AddOrder, u64, char, u32, Stock, Price4>{});
-    }
-    if (type == OrderDelete::type) {
-        return visit(Layout<OrderDelete, u64>{});
-    }
     switch (type) {
     case SystemEvent::type:
         return visit(Layout<SystemEvent, char>{});
@@ -126,6 +118,20 @@ constexpr auto visit_layout(unsigned char type, auto visit, auto unknown) {
     default:
         return unknown;
     }
+}
+
+constexpr auto visit_layout(unsigned char type, auto visit, auto unknown) {
+    using u32 = std::uint32_t;
+    using u64 = std::uint64_t;
+    // Keep this dispatcher small enough to inline into the packet loop.
+    // Add and delete account for 86% of the pinned day.
+    if (type == AddOrder::type) {
+        return visit(Layout<AddOrder, u64, char, u32, Stock, Price4>{});
+    }
+    if (type == OrderDelete::type) {
+        return visit(Layout<OrderDelete, u64>{});
+    }
+    return visit_other_layout(type, visit, unknown);
 }
 
 inline constexpr auto lengths = [] {

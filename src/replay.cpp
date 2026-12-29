@@ -205,21 +205,47 @@ void transmit(int fd, const Options& o, const Source& source) {
 int main(int argc, char** argv) try {
     const auto o = replay::options(argc, argv, true);
     const File file(o.file);
+    if (o.offset >= file.bytes().size()) throw std::runtime_error("--offset outside input file");
     const auto before = Clock::now();
-    const auto source = inspect(file.bytes(), o.payload, o.limit, o.pacing.mode);
+    const auto source = inspect(file.bytes().subspan(o.offset), o.payload, o.limit, o.pacing.mode);
     const auto preparation = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - before);
     const Fd fd(checked(::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), "socket"));
     const int dont_fragment = IP_PMTUDISC_DO;
     checked(::setsockopt(fd.value, IPPROTO_IP, IP_MTU_DISCOVER, &dont_fragment,
                          sizeof(dont_fragment)), "IP_MTU_DISCOVER");
+    if (o.device) {
+        // Keep the flow tuple stable across trials. Suppress local copies
+        // when the feed address is multicast.
+        o.bind_device(fd.value);
+        sockaddr_in local{};
+        local.sin_family = AF_INET;
+        local.sin_addr = o.interface;
+        local.sin_port = htons(o.source_port);
+        checked(::bind(fd.value, reinterpret_cast<const sockaddr*>(&local), sizeof(local)), "bind source");
+        const int loop = 0;
+        checked(::setsockopt(fd.value, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop)), "IP_MULTICAST_LOOP");
+    }
     if (o.multicast()) {
         checked(::setsockopt(fd.value, IPPROTO_IP, IP_MULTICAST_IF, &o.interface,
                              sizeof(o.interface)), "IP_MULTICAST_IF");
     }
     checked(::connect(fd.value, reinterpret_cast<const sockaddr*>(&o.endpoint),
                       sizeof(o.endpoint)), "connect");
+    // Let the coordinator start RX only after inspection and packet planning.
+    // A closed control pipe cancels the run without sending a single packet.
+    if (o.wait_start) {
+        std::cout << "prepared" << std::endl;
+        std::string signal;
+        if (!std::getline(std::cin, signal) || std::cin.eof() || signal != "go") {
+            throw std::runtime_error("replay cancelled before start");
+        }
+    }
     transmit(fd.value, o, source);
-    std::cout << "input_prepare_ns " << preparation.count()
+    if (o.device) {
+        std::cout << "tx_device " << o.device << "\nsource_port " << o.source_port << "\nmulticast_loop 0\n";
+    }
+    std::cout << "input_offset_bytes " << o.offset << "\ninput_bytes " << source.bytes.size()
+              << "\ninput_prepare_ns " << preparation.count()
               << "\npacket_plan_bytes " << source.packed.size() * sizeof(Source::Group) << '\n';
 } catch (const std::exception& error) {
     std::cerr << "itch-replay: " << error.what() << '\n';

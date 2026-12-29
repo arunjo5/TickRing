@@ -43,6 +43,7 @@ int tickring(struct xdp_md *ctx) {
     if (!stats) return XDP_PASS;
     if (ctx->rx_queue_index != config.queue) {
         stats->other_queue++;
+        stats->last_other_queue = ctx->rx_queue_index;
         return XDP_PASS;
     }
     stats->matched++;

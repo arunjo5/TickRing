@@ -32,15 +32,23 @@ def check(expected, packets, *options, reject=False, **counters):
             if proc.poll() is None:
                 proc.kill()
     assert (proc.returncode > 0 if reject else proc.returncode == 0), (cmd, out, err)
+    stats = dict(line.split() for line in out.splitlines() if len(line.split()) == 2)
     if not reject:
+        first = int(stats["first_decode_batch_ns"])
+        last = int(stats["last_decode_batch_ns"])
+        count = int(stats["first_decode_batch_messages"])
+        assert 0 < count <= expected and 0 < first <= last, out
+        if count == expected:
+            assert first == last, out  # Draining end markers cannot extend the data interval.
         counters.update(messages=expected, gaps=0, missing=0, undelivered=0, duplicates=0, late=0,
                         malformed=0, truncated=0, errors=0, end_of_session=1)
+    else:
+        assert not any("decode_batch" in key for key in stats), out
     for key, value in counters.items():
         assert f"{key} {value}" in out.splitlines(), (key, value, out, err)
     if "--latency" in options and reject:
         assert "p50_ns " not in out, out
     if "--latency" in options and not reject:
-        stats = dict(line.split() for line in out.splitlines() if len(line.split()) == 2)
         assert int(stats["latency_samples"]) == expected, out
         assert 0 <= int(stats["p50_ns"]) <= int(stats["p99_ns"]) <= int(stats["p999_ns"]), out
 
@@ -69,6 +77,8 @@ def test_session(path):
     last = HEADER.pack(SESSION, 3, 1) + STOP
     end = HEADER.pack(SESSION, 4, 0xFFFF)
     check(3, [first, last, end], data_packets=2, type_S=2, type_A=1)
+    check(3, [HEADER.pack(SESSION, 1, 0), first, last, end], "--batch", "1",
+          first_decode_batch_messages=2, heartbeats=1)
     check(3, [last, end], "--latency", reject=True, gaps=1, missing=2)
     check(3, [last, first, end], reject=True, gaps=1, late=2, missing=0, undelivered=2)
     overlap = HEADER.pack(SESSION, 2, 2) + ADD + STOP
@@ -102,10 +112,14 @@ def test_session(path):
 
 def test_options(path):
     for args in [("--expect", "0"), ("--rcvbuf", "0"), ("--batch", "0"), ("--batch", "65"), ("--wait", "forever"),
-                 ("--session", "short"), ("--latency", "--verify", path)]:
+                 ("--session", "short"), ("--latency", "--verify", path), ("--device", "lo")]:
         cmd = [RECV, HOST, "0", "--expect", "3", "--timeout-ms", "100", *args]
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=4)
         assert result.returncode > 0 and "ready " not in result.stdout, (cmd, result)
+    for args in [(), ("--interface", "0.0.0.0")]:
+        cmd = [RECV, "239.192.0.1", "0", "--expect", "3", "--device", "lo", *args]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=4)
+        assert result.returncode > 0 and "--interface" in result.stderr, (cmd, result)
 
 
 with tempfile.TemporaryDirectory() as tmp:

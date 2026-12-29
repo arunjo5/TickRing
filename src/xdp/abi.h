@@ -16,6 +16,7 @@ struct feed_counters {
     unsigned long long other_queue;
     unsigned long long collisions;
     unsigned long long redirect_errors;
+    unsigned long long last_other_queue;
 };
 
 // Indexed by the low bits of the first Mold message sequence. An occupied

@@ -12,7 +12,6 @@
 namespace xdp {
 
 struct Options : udp::Options {
-    const char* device = nullptr;
     unsigned index = 0;
     unsigned queue = 0;
     unsigned ring = 16384;
@@ -32,12 +31,13 @@ inline Options options(int argc, char** argv) {
             "[--batch 1..64] [--wait spin|block] [--verify FILE | --latency [--udp]]");
     }
     Options o;
-    o.device = argv[1];
     std::vector<char*> common{argv[0], argv[2], argv[3]};
     bool socket_buffer = false, xsk_flags = false;
     for (int i = 4; i < argc; ++i) {
         const std::string_view key = argv[i];
-        if (key == "--udp") {
+        if (key == "--device") {
+            throw std::runtime_error("xdp-recv takes DEVICE as its first argument");
+        } else if (key == "--udp") {
             o.pass = true;
         } else if (key == "--latency") {
             common.push_back(argv[i]);
@@ -65,12 +65,15 @@ inline Options options(int argc, char** argv) {
         }
     }
     static_cast<udp::Options&>(o) = udp::options(static_cast<int>(common.size()), common.data());
+    o.device = argv[1];
     if (o.endpoint.sin_port == 0) throw std::runtime_error("provide a nonzero feed port");
     if (o.pass && (!o.latency || xsk_flags)) throw std::runtime_error("--udp requires --latency without XSK options");
     if (!o.pass && socket_buffer) throw std::runtime_error("--rcvbuf applies to UDP sockets only");
     if (!o.native && o.zero_copy) throw std::runtime_error("zero-copy requires native XDP");
     o.index = if_nametoindex(o.device);
     if (!o.index) throw std::system_error(errno, std::generic_category(), o.device);
+    // Existing multicast callers can still join by ifindex alone.
+    if (!o.multicast() || o.interface.s_addr != INADDR_ANY) o.check_device(false);
     return o;
 }
 

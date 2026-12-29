@@ -4,6 +4,8 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -79,8 +81,44 @@ inline constexpr std::size_t mtu_payload = 1472;  // 1500 - IPv4 - UDP.
 struct Endpoint {
     sockaddr_in endpoint{};
     in_addr interface{};
+    const char* device = nullptr;
     mold::Session session{'T','I','C','K','R','I','N','G','0','1'};
     bool multicast() const { return IN_MULTICAST(ntohl(endpoint.sin_addr.s_addr)); }
+
+    void check_device(bool sender) const {
+        if (!device) return;
+        const std::string_view name(device);
+        if (name.empty() || name.size() >= IFNAMSIZ) throw std::runtime_error("invalid device name");
+        const auto destination = endpoint.sin_addr.s_addr;
+        if (destination == INADDR_ANY || destination == INADDR_BROADCAST ||
+            (ntohl(destination) >> 24) == IN_LOOPBACKNET) {
+            throw std::runtime_error("device-bound feed requires a non-loopback destination");
+        }
+        const auto local = sender || multicast() ? interface.s_addr : destination;
+        if (local == INADDR_ANY || IN_MULTICAST(ntohl(local))) {
+            throw std::runtime_error("--device requires a local --interface IPv4");
+        }
+
+        // Linux can deliver to an address owned by another port in this
+        // namespace without traversing the link. Check all local addresses.
+        ifaddrs* list = nullptr;
+        checked(::getifaddrs(&list), "getifaddrs");
+        bool assigned = false, local_target = false;
+        for (auto* item = list; item; item = item->ifa_next) {
+            if (!item->ifa_addr || item->ifa_addr->sa_family != AF_INET) continue;
+            const auto address = reinterpret_cast<const sockaddr_in*>(item->ifa_addr)->sin_addr.s_addr;
+            if (address == destination) local_target = true;
+            if (address == local && name == item->ifa_name && !(item->ifa_flags & IFF_LOOPBACK)) assigned = true;
+        }
+        ::freeifaddrs(list);
+        if (sender && local_target) throw std::runtime_error("destination is local to the sender namespace");
+        if (!assigned) throw std::runtime_error("local IPv4 is not assigned to the selected non-loopback device");
+    }
+
+    void bind_device(int fd) const {
+        const auto size = static_cast<socklen_t>(std::string_view(device).size() + 1);
+        checked(::setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, device, size), "SO_BINDTODEVICE");
+    }
 
     void set_session(std::string_view value) {
         if (value.size() != session.size() ||
@@ -93,10 +131,13 @@ struct Endpoint {
 
 struct Options : Endpoint {
     const char* file;
+    std::uint16_t source_port = 0;
+    std::size_t offset = 0;
     std::uint64_t limit = 0;
     std::size_t payload = mtu_payload;
     unsigned batch = 32;
     bool gso = false;
+    bool wait_start = false;
     Pacing pacing{};
     int timeout_ms = 30000;
 };
@@ -105,14 +146,15 @@ inline Options options(int argc, char** argv, bool sender) {
     if (argc < 4) {
         throw std::runtime_error(std::string("usage: ") + argv[0] +
             " FILE IPV4 PORT [--interface LOCAL_IPV4] [--session TEN_CHARS] [--limit MESSAGES]" +
-            (sender ? " [--speed FACTOR | --rate MSG_PER_SEC | --max] [--batch 1..64] [--payload 34..1472] [--gso]"
+            (sender ? " [--offset BYTES] [--device IFNAME --source-port N] [--speed FACTOR | --rate MSG_PER_SEC | --max]"
+                      " [--batch 1..64] [--payload 34..1472] [--gso] [--wait-start]"
                     : " [--timeout-ms MS]"));
     }
     Options o{{}, argv[1]};
     o.endpoint.sin_family = AF_INET;
     o.endpoint.sin_addr = ipv4(argv[2]);
     o.endpoint.sin_port = htons(number<std::uint16_t>(argv[3], sender ? 1 : 0, 65535));
-    bool paced = false;
+    bool paced = false, has_interface = false;
     for (int i = 4; i < argc; ++i) {
         const std::string_view key = argv[i];
         auto arg = [&] {
@@ -121,8 +163,15 @@ inline Options options(int argc, char** argv, bool sender) {
         };
         if (key == "--limit") {
             o.limit = number<std::uint64_t>(arg(), 1, UINT64_MAX);
-        } else if (key == "--interface" && o.multicast()) {
+        } else if (sender && key == "--offset") {
+            o.offset = number<std::size_t>(arg(), 0, SIZE_MAX);
+        } else if (key == "--interface" && (o.multicast() || sender)) {
             o.interface = ipv4(arg());
+            has_interface = true;
+        } else if (sender && key == "--device" && !o.device) {
+            o.device = arg();
+        } else if (sender && key == "--source-port" && !o.source_port) {
+            o.source_port = number<std::uint16_t>(arg(), 1, 65535);
         } else if (key == "--session") {
             o.set_session(arg());
         } else if (!sender && key == "--timeout-ms") {
@@ -131,6 +180,8 @@ inline Options options(int argc, char** argv, bool sender) {
             o.payload = number<std::size_t>(arg(), 34, mtu_payload);
         } else if (sender && key == "--batch") {
             o.batch = number<unsigned>(arg(), 1, max_batch);
+        } else if (sender && key == "--wait-start") {
+            o.wait_start = true;
         } else if (sender && key == "--gso") {
             o.gso = true;
         } else if (sender && (key == "--max" || key == "--speed" || key == "--rate")) {
@@ -143,6 +194,14 @@ inline Options options(int argc, char** argv, bool sender) {
             throw std::runtime_error("unsupported option for this endpoint: " + std::string(key));
         }
     }
+    if (bool(o.device) != bool(o.source_port)) {
+        throw std::runtime_error("use --device and --source-port together");
+    }
+    if (o.offset && !o.limit) throw std::runtime_error("--offset requires --limit");
+    if (has_interface && !o.multicast() && !o.device) {
+        throw std::runtime_error("unicast --interface requires --device");
+    }
+    o.check_device(sender);
     return o;
 }
 

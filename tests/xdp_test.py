@@ -108,7 +108,11 @@ def check(binary, packets, *options, expected=3, timeout_ms=5000, reject=False,
     assert proc.returncode == int(reject), (cmd, proc.returncode, out)
     if reject:
         assert not any(label in out for label in (
-            "p50_ns ", "p99_ns ", "p999_ns ", "latency_bin_ns ", "last_decode_batch_ns ")), out
+            "p50_ns ", "p99_ns ", "p999_ns ", "latency_bin_ns ", "decode_batch")), out
+    else:
+        stats = dict(line.split() for line in out.splitlines() if len(line.split()) == 2)
+        assert 0 < int(stats["first_decode_batch_messages"]) <= expected, out
+        assert 0 < int(stats["first_decode_batch_ns"]) <= int(stats["last_decode_batch_ns"]), out
     if xdp:
         counters.update(xdp_mode="generic" if "generic" in options else "native",
                         xdp_action="pass" if "--udp" in options else "redirect",
@@ -132,6 +136,42 @@ def check(binary, packets, *options, expected=3, timeout_ms=5000, reject=False,
                         latency_samples=expected - drops)
     for key, value in counters.items():
         assert f"{key} {value}" in out.splitlines(), (cmd, key, value, out)
+
+
+def test_device_link(build, reference):
+    reference.write_bytes(b"".join(struct.pack("!Hc10xc", 12, b"S", code) for code in (b"O", b"C")))
+    tx = ["ip", "netns", "exec", TX, build / "itch-replay", reference]
+    options = ["18000", "--device", "feed", "--interface", "192.0.2.1", "--source-port", "17000", "--max"]
+    local = subprocess.run([*tx, "192.0.2.1", *options], capture_output=True, text=True, timeout=4)
+    assert local.returncode > 0 and "destination is local" in local.stderr, local
+    for group, receiver, flags in [
+        (ADDRESS, ["udp-recv"], ["--device", "listen"]),
+        (ADDRESS, ["xdp-recv", "listen"], ["--latency", "--udp"]),
+        (ADDRESS, ["xdp-recv", "listen"], ["--latency"]),
+        ("239.192.0.1", ["udp-recv"], ["--device", "listen", "--interface", ADDRESS]),
+    ]:
+        cmd = ["ip", "netns", "exec", RX, build / receiver[0], *receiver[1:], group, "18000",
+               "--expect", "2", "--timeout-ms", "2000", *flags]
+        with started(cmd, "ready 18000") as proc:
+            sent = subprocess.check_output([*tx, group, *options], text=True, timeout=4)
+            assert {"tx_device feed", "source_port 17000", "multicast_loop 0",
+                    "input_offset_bytes 0", "input_bytes 28"} <= set(sent.splitlines()), sent
+            proc.wait(timeout=4)
+            out = proc.stdout.read()
+        assert proc.returncode == 0 and not attached(), (cmd, out)
+        assert {"rx_device listen", "messages 2", "missing 0", "end_markers 3"} <= set(out.splitlines()), out
+
+    # A real NIC can hash the flow onto another queue. The pass probe
+    # must surface the observed queue without publishing any latency.
+    cmd = ["ip", "netns", "exec", RX, build / "xdp-recv", "listen", ADDRESS, "18000",
+           "--queue", "1", "--expect", "2", "--latency", "--udp", "--timeout-ms", "2000"]
+    with started(cmd, "ready 18000") as proc:
+        subprocess.check_output([*tx, ADDRESS, *options], timeout=4)
+        proc.wait(timeout=4)
+        out = proc.stdout.read()
+    assert proc.returncode == 1 and "xdp_other_queue 4" in out and "p50_ns" not in out, out
+    assert any(row.startswith("xdp_last_other_queue_cpu_") and row.endswith(" 0")
+               for row in out.splitlines()), out
 
 
 def test_transport(build):
@@ -247,6 +287,8 @@ def test(binary):
                  gaps=0, missing=0, malformed=0, errors=0)
     check(binary, complete, **clean)
     check(binary, complete, "--udp", **clean)
+    check(binary, [header.pack(session, 1, 0), first, last, end], "--batch", "1",
+          first_decode_batch_messages=2, heartbeats=1)
     check(binary, complete, "--xdp-mode", "generic", "--wait", "block", "--ring-size", "64", **clean)
     # An impossible combination must not silently fall back to copy mode.
     invalid = subprocess.run(["ip", "netns", "exec", RX, binary, "listen", ADDRESS, "18000",
@@ -291,4 +333,5 @@ if __name__ == "__main__":
         test(build / "xdp-recv")
         test_transport(build)
         with tempfile.TemporaryDirectory() as tmp:
+            test_device_link(build, Path(tmp) / "link.itch")
             test_faults(build, Path(tmp) / "reference.itch")

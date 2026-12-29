@@ -8,7 +8,7 @@ The [December 30, 2019 sample](https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/) conta
 
 The [replay sender](src/replay.cpp) sent **5,746,639 multicast data packets** per path. Both receivers matched an [independent decoder](src/reference.cpp) field by field and reconstructed all 8,251,407,909 source bytes with zero gaps or duplicates. See [per-type counts](results/12302019.txt) and [fault tests](DESIGN.md#independent-verification).
 
-These are Linux VM checks over virtual Ethernet. AF_XDP ran in native XDP **copy mode**. Zero-copy support, final latency and sustained drop-free rates still need a physical NIC.
+These are Linux VM checks over virtual Ethernet with native XDP **copy mode**. Physical latency, drop-free rates and zero-copy support remain unmeasured.
 
 ## Run on Linux
 
@@ -26,7 +26,13 @@ To include the [paired latency and drop-free rate sweep](DESIGN.md#benchmark-pro
 ./scripts/verify-day.sh --benchmark build/trials --napi-cpu 1
 ```
 
-Each trial retains both endpoints’ counters. The summary withholds latency comparisons if either path loses data or the sender misses its pacing budget. [KernelLens and perf](DESIGN.md#kernel-profiling) run separately.
+For [two physical servers on a private link](bench/LINK.md), run the following on the receiver after setup.
+
+```sh
+./bench/compare.py build/day.itch build/trials --link build/link.json --rates 10000000 20000000 30000000
+```
+
+Both workflows retain raw counters. The summary withholds latency comparisons on loss or failed pacing. Timing runs from XDP entry to each decoded message and excludes time waiting on the NIC. [KernelLens and perf](DESIGN.md#kernel-profiling) run separately.
 
 For tests without downloading data, run
 

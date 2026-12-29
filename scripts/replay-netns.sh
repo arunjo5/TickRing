@@ -93,9 +93,14 @@ tx="tickring-tx-$$"
 rx="tickring-rx-$$"
 tracer=
 checker=
+sender_pid=
 # Invoked by the EXIT trap.
 # shellcheck disable=SC2317
 cleanup() {
+    if [[ -n ${sender_pid:-} ]]; then
+        kill "$sender_pid" 2>/dev/null || true
+        wait "$sender_pid" 2>/dev/null || true
+    fi
     if [[ -n ${tracer:-} ]]; then
         kill "$tracer" 2>/dev/null || true
         wait "$tracer" 2>/dev/null || true
@@ -139,8 +144,19 @@ if [[ -n ${TX_CPU:-} ]]; then sender=(taskset -c "$TX_CPU"); fi
 if [[ -n ${RX_CPU:-} ]]; then receiver=(taskset -c "$RX_CPU"); fi
 echo "Linux $(uname -rm), veth multicast, TX_CPU=${TX_CPU:-any} RX_CPU=${RX_CPU:-any}"
 echo "source $file, replay $*, receiver $mode, path $path"
+# Inspect the input before the receiver's idle timeout starts. Only the
+# controller holds the write end, so its exit also cancels a waiting sender.
+mkfifo "$tmp/start"
+ip netns exec "$tx" "${sender[@]}" "$build/itch-replay" "$file" "$group" "$port" \
+    --interface 192.0.2.1 --wait-start "$@" >"$tmp/send" <"$tmp/start" &
+sender_pid=$!
+exec {start_fd}>"$tmp/start"
+until grep -qx prepared "$tmp/send"; do
+    if ! kill -0 "$sender_pid" 2>/dev/null; then wait "$sender_pid" || true; sender_pid=; exit 1; fi
+    sleep 0.02
+done
 ip netns exec "$rx" "${receiver[@]}" "${rx_args[@]}" "$group" "$port" \
-    --interface 192.0.2.2 "${common[@]}" >"$tmp/check" &
+    --interface 192.0.2.2 "${common[@]}" >"$tmp/check" {start_fd}>&- &
 checker=$!
 until grep -q '^ready ' "$tmp/check"; do
     if ! kill -0 "$checker" 2>/dev/null; then wait "$checker" || true; checker=; exit 1; fi
@@ -163,7 +179,7 @@ if [[ $profile == kernellens ]]; then
     [[ /proc/$checker/exe -ef ${rx_args[0]} ]] || { echo "unexpected receiver PID" >&2; exit 1; }
     echo "receiver_pid $checker"
     "${KERNELLENS:?}" --pid "$checker" --duration 0 --no-metrics \
-        --json-output "${TRACE_PREFIX:?}.jsonl" >"$TRACE_PREFIX.out" 2>"$TRACE_PREFIX.err" &
+        --json-output "${TRACE_PREFIX:?}.jsonl" >"$TRACE_PREFIX.out" 2>"$TRACE_PREFIX.err" {start_fd}>&- &
     tracer=$!
     deadline=$((SECONDS + 15))
     until grep -qs "^READY pid=$checker " "$TRACE_PREFIX.err"; do
@@ -174,10 +190,14 @@ if [[ $profile == kernellens ]]; then
         sleep 0.02
     done
 fi
+kill -0 "$checker" 2>/dev/null || { echo "receiver exited before replay" >&2; exit 1; }
 echo '[sender]'
-ip netns exec "$tx" "${sender[@]}" "$build/itch-replay" "$file" "$group" "$port" \
-    --interface 192.0.2.1 "$@" | tee "$tmp/send"
+echo go >&"$start_fd"
+exec {start_fd}>&-
 rc=0
+wait "$sender_pid" || rc=$?
+sender_pid=
+cat "$tmp/send"
 wait "$checker" || rc=$?
 checker=
 if [[ $profile == kernellens ]]; then

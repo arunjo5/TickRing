@@ -97,7 +97,6 @@ bool run(const Options& o, Sink& sink, Check check, int ifindex = 0) {
     Batch batch;
     const int flags = o.spin ? MSG_DONTWAIT : MSG_WAITFORONE;
     const auto timeout = std::chrono::milliseconds(o.timeout_ms);
-    Clock::time_point decoded{};
     rusage before{}, after{};
     checked(::getrusage(RUSAGE_SELF, &before), "getrusage");
     replay::listen_on(fd.value, o, o.timeout_ms, o.rcvbuf, ifindex);
@@ -122,9 +121,7 @@ bool run(const Options& o, Sink& sink, Check check, int ifindex = 0) {
             batch.dispatch(static_cast<unsigned>(i), handler, stats, sink);
         }
         const auto now = Clock::now();
-        // Share the sender's monotonic epoch in the namespace harness. Stop
-        // at the batch containing the final message, before the EOS drain.
-        if (handler.messages == o.expected && decoded == Clock::time_point{}) decoded = now;
+        stats.decoded(now, handler.messages, o.expected);
         if (!draining && seq.ended()) {
             draining = true;
             expiry = now + 20ms;
@@ -140,7 +137,7 @@ bool run(const Options& o, Sink& sink, Check check, int ifindex = 0) {
     std::cout << "socket_drops " << stats.socket_drops << "\ntruncated " << stats.truncated
               << "\ncontrol_truncated " << stats.control_truncated << '\n';
     const bool ok = check(handler) && !stats.truncated && !stats.control_truncated && !stats.socket_drops;
-    return report(o, handler, sink, stats, ok, decoded, before, after);
+    return report(o, handler, sink, stats, ok, before, after);
 }
 
 }  // namespace udp

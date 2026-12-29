@@ -63,6 +63,24 @@ def test(path):
     day = b"".join(records)
     path.write_bytes(day)
 
+    # Cancellation, a failed controller and an invalid start must send nothing.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
+        peer.bind((HOST, 0))
+        cmd = [REPLAY, path, HOST, str(peer.getsockname()[1]), "--max", "--wait-start"]
+        for signal in ("", "abort\n", "go", "go\n"):
+            with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) as proc:
+                try:
+                    assert select.select([proc.stdout], [], [], 4)[0]
+                    assert proc.stdout.readline() == "prepared\n"
+                    assert not select.select([peer], [], [], 0)[0]
+                    _, err = proc.communicate(signal, timeout=4)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                assert (proc.returncode == 0) == (signal == "go\n"), err
+                assert bool(select.select([peer], [], [], 0)[0]) == (signal == "go\n")
+
     # Exactly four length-prefixed System Events fit beside the 20-byte header.
     first = HEADER.pack(SESSION, 1, 4) + day[:56]
     last = HEADER.pack(SESSION, 5, 2) + day[56:]
@@ -71,10 +89,25 @@ def test(path):
     custom = b"NASDAQ0001"
     limited = capture(path, "--session", custom.decode(), "--rate", "50000", "--limit", "5")
     assert limited == [HEADER.pack(custom, 1, 5) + day[:70]] + [HEADER.pack(custom, 6, 0xFFFF)] * 3
+    sliced = capture(path, "--max", "--offset", "28", "--limit", "3")
+    assert sliced == [HEADER.pack(SESSION, 1, 3) + day[28:70]] + [HEADER.pack(SESSION, 4, 0xFFFF)] * 3
 
     for args in [("--speed", "0"), ("--rate", "0"), ("--max", "--rate", "1"),
-                 ("--session", "short"), ("--batch", "0")]:
+                 ("--session", "short"), ("--batch", "0"), ("--source-port", "18001"),
+                 ("--offset", "14"), ("--offset", "1", "--limit", "1"),
+                 ("--offset", str(len(day)), "--limit", "1"), ("--offset", "999", "--limit", "1"),
+                 ("--offset", "70", "--limit", "2"), ("--interface", HOST),
+                 ("--device", "lo", "--source-port", "18001")]:
         capture(path, *args, reject=True)
+
+    # Invalid link options must fail before opening the (deliberately absent) input.
+    for args, error in [(("--interface", HOST), "--source-port"),
+                        (("--source-port", "18001"), "--interface"),
+                        (("--interface", "0.0.0.0", "--source-port", "18001"), "--interface"),
+                        (("--interface", HOST, "--source-port", "0"), "invalid number")]:
+        cmd = [REPLAY, path.with_suffix(".missing"), "239.192.0.1", "18000", "--device", "lo", *args]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=4)
+        assert result.returncode > 0 and error in result.stderr, (cmd, result)
 
     heartbeat = HEADER.pack(SESSION, 5, 0)
     check(path, [first, heartbeat, last, end], counter="missing 0")

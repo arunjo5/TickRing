@@ -29,13 +29,13 @@ bool receive(const xdp::Options& o, const xdp::Program& program, auto& sink) {
     const auto timeout = std::chrono::milliseconds(o.timeout_ms);
     std::uint64_t invalid_frames = 0, checksum_errors = 0, wakeups = 0;
     udp::BatchStats stats;
-    Clock::time_point decoded{};
     bool draining = false;
     rusage before{}, after{};
     const auto link = program.attach(o, socket.fd());
     replay::checked(::getrusage(RUSAGE_SELF, &before), "getrusage");
     std::cout << "ready " << ntohs(o.endpoint.sin_port) << "\nbind_mode "
-              << (o.zero_copy ? "zero-copy" : "copy") << "\nring_size " << o.ring << std::endl;
+              << (o.zero_copy ? "zero-copy" : "copy") << "\nring_size " << o.ring
+              << "\nrx_device " << o.device << std::endl;
     auto expiry = Clock::now() + timeout;
     for (;;) {
         const auto n = socket.receive(o.batch, [&](feed::Bytes frame) {
@@ -69,7 +69,7 @@ bool receive(const xdp::Options& o, const xdp::Program& program, auto& sink) {
         }
         ++stats.batches;
         stats.largest_batch = std::max(stats.largest_batch, n);
-        if (handler.messages == o.expected && decoded == Clock::time_point{}) decoded = now;
+        stats.decoded(now, handler.messages, o.expected);
         if (!draining && handler.sequence().ended()) {
             draining = true;
             expiry = now + 20ms;
@@ -85,7 +85,7 @@ bool receive(const xdp::Options& o, const xdp::Program& program, auto& sink) {
               << "\nneed_wakeups " << wakeups << '\n';
     const bool ring_ok = socket.report();
     return udp::report(o, handler, sink, stats, ring_ok && filter_ok && !invalid_frames && !checksum_errors,
-                       decoded, before, after);
+                       before, after);
 }
 
 }  // namespace

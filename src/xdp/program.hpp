@@ -59,6 +59,9 @@ public:
         for (std::size_t cpu = 0; cpu < values.size(); ++cpu) {
             const auto& row = values[cpu];
             if (row.matched) std::cout << "xdp_matched_cpu_" << cpu << ' ' << row.matched << '\n';
+            if (row.other_queue) {
+                std::cout << "xdp_last_other_queue_cpu_" << cpu << ' ' << row.last_other_queue << '\n';
+            }
             total.matched += row.matched;
             total.other_queue += row.other_queue;
             total.collisions += row.collisions;

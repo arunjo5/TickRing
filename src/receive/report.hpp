@@ -10,13 +10,26 @@
 namespace udp {
 
 struct BatchStats {
+    using Time = std::chrono::steady_clock::time_point;
     std::uint64_t batches = 0, empty_polls = 0;
     unsigned largest_batch = 0;
+    Time first_decode{}, last_decode{};
+    std::uint64_t first_messages = 0;
+
+    // Reuse the timeout clock read after each batch. Only messages decoded
+    // after the first data batch belong to the receiver-local time span.
+    void decoded(Time now, std::uint64_t messages, std::uint64_t expected) {
+        if (first_messages == 0 && messages != 0) {
+            first_decode = now;
+            first_messages = messages;
+        }
+        if (messages == expected && last_decode == Time{}) last_decode = now;
+    }
 };
 
 template<class Sink>
 bool report(const Options& o, const feed::Handler& handler, Sink& sink,
-            const BatchStats& stats, bool transport_ok, std::chrono::steady_clock::time_point decoded,
+            const BatchStats& stats, bool transport_ok,
             const rusage& before, const rusage& after) {
     const auto micros = [](timeval t) { return t.tv_sec * 1000000LL + t.tv_usec; };
     const auto cpu = micros(after.ru_stime) - micros(before.ru_stime) +
@@ -53,8 +66,12 @@ bool report(const Options& o, const feed::Handler& handler, Sink& sink,
         ok = ok && sink.complete();
     }
     if (ok) {
-        std::cout << "last_decode_batch_ns " << std::chrono::duration_cast<std::chrono::nanoseconds>(
-            decoded.time_since_epoch()).count() << '\n';
+        const auto ns = [](BatchStats::Time t) {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
+        };
+        std::cout << "first_decode_batch_ns " << ns(stats.first_decode)
+                  << "\nfirst_decode_batch_messages " << stats.first_messages
+                  << "\nlast_decode_batch_ns " << ns(stats.last_decode) << '\n';
     }
     if (!seq.ended()) std::cerr << "timed out before end of session\n";
     if (!ok) std::cerr << "incomplete or invalid feed, see counters\n";

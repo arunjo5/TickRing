@@ -19,8 +19,18 @@ inline void listen_on(int fd, const Endpoint& o, int timeout_ms,
         checked(::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof(buffer)), "SO_RCVBUF");
     }
     auto endpoint = o.endpoint;
+    if (o.device) o.bind_device(fd);
     checked(::bind(fd, reinterpret_cast<sockaddr*>(&endpoint), sizeof(endpoint)), "bind");
     if (o.multicast()) {
+        if (o.device) {
+            if (!ifindex) {
+                ifindex = static_cast<int>(::if_nametoindex(o.device));
+                if (!ifindex) throw std::system_error(errno, std::generic_category(), o.device);
+            }
+            // Exclude memberships that other sockets joined on this host.
+            const int all = 0;
+            checked(::setsockopt(fd, IPPROTO_IP, IP_MULTICAST_ALL, &all, sizeof(all)), "IP_MULTICAST_ALL");
+        }
         const ip_mreqn membership{o.endpoint.sin_addr, o.interface, ifindex};
         checked(::setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &membership,
                              sizeof(membership)), "IP_ADD_MEMBERSHIP");
@@ -31,7 +41,9 @@ inline void listen_on(int fd, const Endpoint& o, int timeout_ms,
     checked(::getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &actual, &size), "SO_RCVBUF");
     size = sizeof(endpoint);
     checked(::getsockname(fd, reinterpret_cast<sockaddr*>(&endpoint), &size), "getsockname");
-    std::cout << "ready " << ntohs(endpoint.sin_port) << "\nreceive_buffer " << actual << std::endl;
+    std::cout << "ready " << ntohs(endpoint.sin_port) << "\nreceive_buffer " << actual << '\n';
+    if (o.device) std::cout << "rx_device " << o.device << '\n';
+    std::cout.flush();
 }
 
 }  // namespace replay
