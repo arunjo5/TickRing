@@ -316,7 +316,11 @@ def run(args, files, case, trial, path, link=None):
     name = f"{case.name}-{trial}-{path}"
     print(name, end=" ", flush=True)
     if link:
-        proc = link.run(case, path, SLICES[case.name][0] if case.name in SLICES else 0)
+        link.trial_snapshot(name + "-before")
+        try:
+            proc = link.run(case, path, SLICES[case.name][0] if case.name in SLICES else 0)
+        finally:
+            link.trial_snapshot(name + "-after")
     else:
         proc = veth(args, files, case, path)
     (args.output / (name + ".log")).write_text(proc.stdout)

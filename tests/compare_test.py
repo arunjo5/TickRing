@@ -5,6 +5,7 @@ import shlex
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,7 +13,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
 from compare import (DAY_BYTES, DAY_COUNT, QUANTILES, ROOT, Workload, assess, check_line_rate,
                      counters, schedule, summarize)
-from link import Link, endpoint, run_pair
+from link import Link, endpoint, fixed_coalescing, run_pair
 
 RATE = Workload("rate-1000000", 1001, 1_000_000)
 LATENCY = Workload("paced", RATE.count, RATE.rate)
@@ -118,12 +119,35 @@ class Benchmark(unittest.TestCase):
             cfg["tx"]["ssh"] = "sender"
             args.link.write_text(json.dumps(cfg))
             link = Link(args)
+            self.assertFalse(link.restore_coalescing)
+            args.link.write_text(json.dumps({**cfg, "rx": {**cfg["rx"], "restore_coalescing": "false"}}))
+            with self.assertRaises(ValueError):
+                Link(args)
             cmd = ["sha256sum", "/a b/itch-replay", "file's name"]
             self.assertEqual(shlex.split(link.tx(*cmd)[-1]), endpoint(cmd))
             for key, value in [("ip", "1.1.1.1"), ("ip", "10.1.1.3"), ("ssh", "-V")]:
                 args.link.write_text(json.dumps({**cfg, "tx": {**cfg["tx"], key: value}}))
                 with self.assertRaises(ValueError):
                     Link(args)
+
+    def test_coalescing_on_attach(self):
+        initial = "Adaptive RX: off  TX: off\nrx-usecs:\t2\ntx-usecs:\t20"
+        reset = "Adaptive RX: on  TX: on\nrx-usecs: 50\ntx-usecs: 50"
+        self.assertEqual(fixed_coalescing(initial), (2, 20))
+        for invalid in (None, reset, initial.replace("20", "n/a"), initial.replace("TX: off", "TX: on")):
+            with self.assertRaises(ValueError):
+                fixed_coalescing(invalid)
+        link = Link.__new__(Link)
+        link.rx_device, link.rx_ns, link.coalescing = "eth0", None, initial
+        with patch("link.subprocess.check_output") as query, patch("link.subprocess.run") as write:
+            query.side_effect = [initial, reset, initial, reset, reset]
+            self.assertEqual(link.ensure_coalescing(), initial)
+            write.assert_not_called()
+            self.assertEqual(link.ensure_coalescing(), initial)
+            self.assertEqual(write.call_args.args[0], endpoint(["ethtool", "-C", "eth0", "adaptive-rx",
+                             "off", "adaptive-tx", "off", "rx-usecs", "2", "tx-usecs", "20"]))
+            with self.assertRaisesRegex(OSError, "could not restore"):
+                link.ensure_coalescing()
 
     def test_full_day_gate(self):
         case = Workload("verify", DAY_COUNT, 5_000_000)

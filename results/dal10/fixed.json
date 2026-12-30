@@ -1,0 +1,72 @@
+{
+  "latency_ns": {
+    "paced": {
+      "udp": {
+        "p50_ns": 2600.5,
+        "p99_ns": 4095.5,
+        "p999_ns": 9825.0
+      },
+      "xdp": {
+        "p50_ns": 1509.0,
+        "p99_ns": 2329.5,
+        "p999_ns": 3650.0
+      }
+    }
+  },
+  "rates": {
+    "16000000": {
+      "udp": true,
+      "xdp": true
+    }
+  },
+  "highest_tested_pass": {
+    "udp": {
+      "target_mps": 16000000,
+      "min_sent_mps": 15999997.874801794,
+      "min_rx_active_mps": 16000076.044108711
+    },
+    "xdp": {
+      "target_mps": 16000000,
+      "min_sent_mps": 15999997.96053367,
+      "min_rx_active_mps": 16000053.250675432
+    }
+  },
+  "issues": {},
+  "tails_withheld": {},
+  "environment": {
+    "cpu": "Intel(R) Xeon(R) Platinum 8260 CPU @ 2.40GHz",
+    "cpu_count": 96,
+    "kernel": "6.8.0-163-generic",
+    "machine": "x86_64",
+    "nic": "eth0 (i40e)",
+    "xdp": "native, queue 0, zero-copy, detached for UDP throughput",
+    "clock": "XDP entry to post-decode CLOCK_MONOTONIC",
+    "platform": "physical link",
+    "throughput": "independent TX dispatch and RX first-to-last batch intervals",
+    "payload": 1472,
+    "tx_checksum": "offload",
+    "tx": {
+      "cpu": "Intel(R) Xeon(R) Platinum 8260 CPU @ 2.40GHz",
+      "cpu_id": 6,
+      "kernel": "6.8.0-163-generic",
+      "driver": "i40e",
+      "pci_id": "8086:1589",
+      "mtu": 1500,
+      "speed_mbps": 10000,
+      "virtualization": "none"
+    },
+    "rx": {
+      "cpu": "Intel(R) Xeon(R) Platinum 8260 CPU @ 2.40GHz",
+      "cpu_id": 6,
+      "kernel": "6.8.0-163-generic",
+      "driver": "i40e",
+      "pci_id": "8086:1589",
+      "mtu": 1500,
+      "speed_mbps": 10000,
+      "virtualization": "none"
+    }
+  },
+  "fixed_rate_messages": 268744780,
+  "latency_rate_mps": 5000000,
+  "rounds_per_path": 2
+}

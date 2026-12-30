@@ -1,0 +1,23 @@
+Wed Dec 30 06:52:10 AM UTC 2026
+kernel.numa_balancing = 0
+Wed Dec 30 06:52:10 UTC 2026
+probe-0-udp pass
+probe-0-xdp pass
+verify-0-udp pass
+verify-0-xdp pass
+paced-0-xdp warm-up
+paced-0-udp warm-up
+paced-1-udp pass
+paced-1-xdp pass
+paced-2-xdp pass
+paced-2-udp pass
+rate-16000000-0-udp warm-up
+rate-16000000-0-xdp warm-up
+rate-16000000-1-xdp pass
+rate-16000000-1-udp pass
+rate-16000000-2-udp pass
+rate-16000000-2-xdp pass
+[JSON in fixed.json]
+Wed Dec 30 07:04:16 UTC 2026
+kernel.numa_balancing = 1
+Wed Dec 30 07:04:16 AM UTC 2026

@@ -1,0 +1,143 @@
+{
+  "latency_ns": {
+    "regular": null,
+    "open": null,
+    "close": null,
+    "paced": null
+  },
+  "rates": {
+    "10000000": {
+      "udp": true,
+      "xdp": true
+    },
+    "20000000": {
+      "udp": false,
+      "xdp": false
+    },
+    "21000000": {
+      "udp": false,
+      "xdp": false
+    },
+    "23000000": {
+      "udp": false,
+      "xdp": false
+    }
+  },
+  "highest_tested_pass": {
+    "udp": {
+      "target_mps": 10000000,
+      "min_sent_mps": 9999999.124076087,
+      "min_rx_active_mps": 10000014.430074288
+    },
+    "xdp": {
+      "target_mps": 10000000,
+      "min_sent_mps": 9999998.622112961,
+      "min_rx_active_mps": 10000010.954282815
+    }
+  },
+  "issues": {
+    "regular": {
+      "udp": [
+        "sender late"
+      ],
+      "xdp": [
+        "sender late"
+      ]
+    },
+    "open": {
+      "udp": [
+        "sender late",
+        "sender stall"
+      ],
+      "xdp": [
+        "sender late",
+        "sender stall"
+      ]
+    },
+    "close": {
+      "udp": [
+        "sender late",
+        "sender overrun",
+        "sender stall"
+      ],
+      "xdp": [
+        "sender late",
+        "sender overrun",
+        "sender stall"
+      ]
+    },
+    "paced": {
+      "xdp": [
+        "sender stall"
+      ]
+    },
+    "rate-20000000": {
+      "udp": [
+        "sender late",
+        "sender stall"
+      ],
+      "xdp": [
+        "sender late",
+        "sender stall"
+      ]
+    },
+    "rate-21000000": {
+      "udp": [
+        "sender late",
+        "sender stall"
+      ],
+      "xdp": [
+        "sender late",
+        "sender stall"
+      ]
+    },
+    "rate-23000000": {
+      "udp": [
+        "sender late",
+        "sender stall"
+      ],
+      "xdp": [
+        "sender late",
+        "sender overrun",
+        "sender stall"
+      ]
+    }
+  },
+  "tails_withheld": {},
+  "environment": {
+    "cpu": "Intel(R) Xeon(R) Platinum 8260 CPU @ 2.40GHz",
+    "cpu_count": 96,
+    "kernel": "6.8.0-163-generic",
+    "machine": "x86_64",
+    "nic": "eth0 (i40e)",
+    "xdp": "native, queue 0, zero-copy, detached for UDP throughput",
+    "clock": "XDP entry to post-decode CLOCK_MONOTONIC",
+    "platform": "physical link",
+    "throughput": "independent TX dispatch and RX first-to-last batch intervals",
+    "payload": 1472,
+    "tx_checksum": "offload",
+    "tx": {
+      "cpu": "Intel(R) Xeon(R) Platinum 8260 CPU @ 2.40GHz",
+      "cpu_id": 6,
+      "kernel": "6.8.0-163-generic",
+      "driver": "i40e",
+      "pci_id": "8086:1589",
+      "mtu": 1500,
+      "speed_mbps": 10000,
+      "virtualization": "none"
+    },
+    "rx": {
+      "cpu": "Intel(R) Xeon(R) Platinum 8260 CPU @ 2.40GHz",
+      "cpu_id": 6,
+      "kernel": "6.8.0-163-generic",
+      "driver": "i40e",
+      "pci_id": "8086:1589",
+      "mtu": 1500,
+      "speed_mbps": 10000,
+      "virtualization": "none"
+    }
+  },
+  "fixed_rate_messages": 268744780,
+  "latency_rate_mps": 10000000,
+  "rounds_per_path": 2
+}

@@ -1,0 +1,93 @@
+{
+  "latency_ns": {
+    "paced": {
+      "udp": {
+        "p50_ns": 2523.5,
+        "p99_ns": 4183.0,
+        "p999_ns": 4420557.5
+      },
+      "xdp": {
+        "p50_ns": 1511.5,
+        "p99_ns": 2403.0,
+        "p999_ns": 3802050.5
+      }
+    }
+  },
+  "rates": {
+    "12000000": {
+      "udp": true,
+      "xdp": true
+    },
+    "14000000": {
+      "udp": true,
+      "xdp": true
+    },
+    "16000000": {
+      "udp": true,
+      "xdp": true
+    },
+    "18000000": {
+      "udp": false,
+      "xdp": false
+    }
+  },
+  "highest_tested_pass": {
+    "udp": {
+      "target_mps": 16000000,
+      "min_sent_mps": 15999998.09579952,
+      "min_rx_active_mps": 16000065.466106331
+    },
+    "xdp": {
+      "target_mps": 16000000,
+      "min_sent_mps": 15999997.214666385,
+      "min_rx_active_mps": 16000048.204860657
+    }
+  },
+  "issues": {
+    "rate-18000000": {
+      "udp": [
+        "sender late"
+      ],
+      "xdp": [
+        "sender late"
+      ]
+    }
+  },
+  "tails_withheld": {},
+  "environment": {
+    "cpu": "Intel(R) Xeon(R) Platinum 8260 CPU @ 2.40GHz",
+    "cpu_count": 96,
+    "kernel": "6.8.0-163-generic",
+    "machine": "x86_64",
+    "nic": "eth0 (i40e)",
+    "xdp": "native, queue 0, zero-copy, detached for UDP throughput",
+    "clock": "XDP entry to post-decode CLOCK_MONOTONIC",
+    "platform": "physical link",
+    "throughput": "independent TX dispatch and RX first-to-last batch intervals",
+    "payload": 1472,
+    "tx_checksum": "offload",
+    "tx": {
+      "cpu": "Intel(R) Xeon(R) Platinum 8260 CPU @ 2.40GHz",
+      "cpu_id": 6,
+      "kernel": "6.8.0-163-generic",
+      "driver": "i40e",
+      "pci_id": "8086:1589",
+      "mtu": 1500,
+      "speed_mbps": 10000,
+      "virtualization": "none"
+    },
+    "rx": {
+      "cpu": "Intel(R) Xeon(R) Platinum 8260 CPU @ 2.40GHz",
+      "cpu_id": 6,
+      "kernel": "6.8.0-163-generic",
+      "driver": "i40e",
+      "pci_id": "8086:1589",
+      "mtu": 1500,
+      "speed_mbps": 10000,
+      "virtualization": "none"
+    }
+  },
+  "fixed_rate_messages": 268744780,
+  "latency_rate_mps": 5000000,
+  "rounds_per_path": 2
+}

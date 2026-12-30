@@ -1,5 +1,7 @@
 # TickRing design
 
+The [bare-metal results](#dallas-hardware-checks) and [replay evidence](results/dal10/README.md) cover native zero-copy on 10 GbE. The VM experiments below document development decisions.
+
 ## Where decoding begins
 
 `itch::decode` consumes a span containing one [ITCH 5.0](https://nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/NQTVITCHspecification.pdf) payload, starting at the type byte. The [historical reader](src/verify.cpp) consumes the two-byte big-endian record length. Keeping framing separate lets both network paths pass exactly the same input to the decoder.
@@ -461,6 +463,59 @@ Use `--limit 20000000` for a short fixed-rate prefix. This leaves the exchange s
 **Link checks.** Attaching XDP can disrupt carrier. After the receiver signals readiness, both endpoints must observe stable carrier and resolve their neighbours before the sender starts. For a known physical link speed, reject full-day fixed rates whose minimum serialized size exceeds the slower port. The calculation adds 86 bytes per packed datagram to the source byte count, covering Mold, IPv4, UDP, Ethernet framing, preamble and inter-frame gap. This lower bound excludes control traffic, provider overhead and shaping. It makes the 40M and 60M points ineligible on 10 GbE. Prefix and exchange-time workloads require separate pacing checks.
 
 **Evidence.** Record both endpoints' settings, sender binary and day hashes, queue, bind mode, CPU choices, source and destination, offload configuration and before/after driver counters. Recheck the input and configuration at the end of the sweep. Record PCI IDs, interrupt affinity, receive packet steering, CPU governor and pause settings where available. Withhold a physical latency pair if XDP ran on multiple CPUs or changed CPUs between measured trials. UDP throughput runs with XDP detached, so inspect IRQ placement and pause counters separately before making a capacity claim. Driver packet counters can account for redirects differently, so delivery is reconciled with the observed feed and XDP counters. A link or sender bottleneck can hide the receiver's limit. A copy-mode result cannot establish zero-copy performance.
+
+### Dallas hardware checks
+
+The two Dallas 10 hosts each have two Intel Xeon Platinum 8260 CPUs, 384 GB RAM and Intel X710-T4 10 GbE ports. Both run Ubuntu 24.04.5 with Linux 6.8.0-163-generic, the in-tree `i40e` driver, firmware 9.50, GCC 13.3 Release, Clang 18, libxdp 1.4.2 and libbpf 1.3.0. The test link uses private unicast with MTU 1,500. Management uses a separate interface. The reported hardware RX timestamp filters cover PTP traffic only. We therefore start at native XDP entry on both paths and make no wire-to-decode claim.
+
+**Keep the receiver fixed.** Both hosts use CPU 6 for the application and CPU 8 for the single data queue's interrupt, on the NIC's NUMA node. The queue has 2,048 RX and TX descriptors. Both ports report pause disabled. We used polling with batches up to eight, 32 MiB reported socket buffer for UDP and a 16,384-entry RX ring for native zero-copy AF_XDP. In an [alternative probe](results/dal10/blocking.tar.gz) with one packet per blocking call, UDP passed but the AF_XDP receiver timed out with zero XDP matches. That disqualifies the pair. We have no evidence that polling is optimal across all configurations.
+
+**Timer reset on XDP attach.** On the sender's matching X710, attaching native XDP for either pass or zero-copy redirect changed both timers from fixed 2 µs RX and 20 µs TX to adaptive 50 µs. Detaching reset them again. These [no-traffic attachment checks](results/dal10/timers.txt) deliberately expire without a feed. A before/after check alone could miss different settings during replay. With `rx.restore_coalescing` enabled the coordinator restores and reads back the entire original coalescing report after the receiver signals readiness, before releasing the sender. A mismatch prevents dispatch. It repeats the check after teardown. All of this runs outside the timed interval.
+
+**Shared handler CPU cost.** On sender CPU 6 with the performance governor, three measured passes over all 268,744,780 messages in prebuilt datagrams averaged 13.16 thread CPU ns/message. This exercises the shared handler, sequence tracking and throughput sink in memory. It excludes packet construction, I/O and the NIC. To isolate the per-message clock and store, we also alternated the throughput and timing sinks in ABBA order three times per exchange-timed slice. Each observation includes six passes after one warm-up. Median paired overhead was 17.90 ns/message at the open and 17.16 ns/message at the close, with zero major faults. This calibration omits the XDP timestamp lookup. We keep timing disabled for throughput and never subtract these costs from latency. See the [raw observations](results/dal10/cpu.log) and rerun with `CPU=6 bash results/dal10/cpu.sh` after preparing the day.
+
+#### Why the full day mattered
+
+The [refined sweep](results/dal10/refined.json) showed millisecond p99.9 on both paths even though p99 stayed below 5 µs. A separate perf run at the same rate on the first 50M messages showed p99.9 of 9,915 ns for UDP and 5,310 ns for AF_XDP. Shortening the trace had hidden the problem.
+
+We repeated perf over the whole day, sampling CPU clock every 1,003,009 ns and recording scheduler switches. The millisecond tails returned. In the first-to-last decode window neither receiver was scheduled out for more than 72 µs at a time. The CPU samples showed periodic page-table work. Each path had 46 samples in `change_pte_range` and 29 in `vm_normal_page`, clustered roughly every 2.7 seconds. Storing one 64-bit latency per message creates a 2,149,958,240-byte array. We suspected automatic NUMA balancing was scanning this working set, even though the receiver stayed on one CPU.
+
+We disabled automatic NUMA balancing on the **receiver only** and repeated the 5M messages/s latency workload and the 16M/s throughput point. The [follow-up](results/dal10/fixed.json) kept the same binaries, NIC settings, CPU placement, schedule and scoring. Unscored reference verification ran at 10M/s instead of 5M/s. The table gives nanoseconds from native XDP entry to decoded message, taking the median of two full-day nearest ranks per path in mirrored order after warm-up.
+
+| RX NUMA balancing | Path | p50 ns | p99 ns | p99.9 ns |
+| --- | --- | ---: | ---: | ---: |
+| On | UDP | 2,523.5 | 4,183 | 4,420,557.5 |
+| On | AF_XDP | 1,511.5 | 2,403 | 3,802,050.5 |
+| Off | UDP | 2,600.5 | 4,095.5 | 9,825 |
+| Off | AF_XDP | 1,509 | 2,329.5 | 3,650 |
+
+Most of the change at p99.9 was common to both receivers. UDP p50 actually rose by 77 ns. Within the final configuration, UDP p99.9 was 9,866 and 9,784 ns, versus 3,648 and 3,652 ns for AF_XDP. Two repetitions demonstrate repeatability on these hosts over a short interval. They do not characterize day-to-day variation. Automatic balancing is a system-wide policy that can benefit workloads with changing CPU or memory placement. The benchmark never changes it implicitly.
+
+**Reversal check.** We repeated both full-day traces with balancing off, then restored it and traced both paths again. The following are individual **unscored** p99.9 readings at 5M messages/s. Sample counts combine `change_pte_range` and `vm_normal_page` on the receiver thread within each decode window. See [the trace script](results/dal10/trace.sh) and [sample timestamps and switch intervals](results/dal10/profile.tar.gz).
+
+| RX NUMA balancing | UDP p99.9 ns | UDP samples in those functions | AF_XDP p99.9 ns | AF_XDP samples in those functions |
+| --- | ---: | ---: | ---: | ---: |
+| On | 4,233,671 | 75 | 4,310,165 | 75 |
+| Off | 9,828 | 0 | 3,558 | 0 |
+| Restored | 3,716,214 | 83 | 3,626,065 | 75 |
+
+The repeated disappearance and return of both the kernel work and the long tail implicate automatic balancing on this machine. Sampling does not identify the precise memory range scanned or prove that every outlier has the same cause. A receiver without the timing array can have a different memory footprint. We keep these traces separate from the scored table.
+
+#### Delivery and sender limits
+
+The [first sweep](results/dal10/paired.json) passed the 10M messages/s throughput target on both paths. We rejected latency at that same load because one sender stall lasted 27.624 ms. Sender lateness also invalidated every exchange-time comparison, including the opening and closing bursts. We retained all rejected trials and repeated the full-day latency comparison at 5M/s. Neither pacing thresholds nor the trading day changed.
+
+In the [second sweep](results/dal10/refined.json), both paths passed 12M, 14M and **16M messages/s** with per-message timing off. All four scored 16M runs had zero sequence gaps or duplicates. Out of 5,746,639 data packets per run, 39,747 to 49,226 returned from the send call over 100 µs late. At 18M that range rose to 90,850–105,956. Every repetition exceeded the 1% limit. The 20M, 21M and 23M trials in the first sweep also failed sender pacing. The highest passing target establishes a lower bound on receiver capacity. It gives no evidence of a throughput advantage for either receiver.
+
+For both sweeps, queue interrupt deltas stayed on CPU 8. Sender counters showed no increase in pause, drop or error counts checked. Some RX packet counters reset across XDP changes. We therefore use end-to-end sequence numbers, transport counters, XDP matches when attached and exact totals for delivery. The separate verification runs compared every decoded message against the independent reader and reconstructed the entire input byte for byte.
+
+**Where the sender falls behind.** An [offline walk of the actual packet plan](results/dal10/schedule.txt) computes the next available transmit time on an otherwise idle 10 GbE port. It finds no serialization backlog at the 18M target. The close has 1,671 datagram deadlines in its busiest sliding millisecond, versus 582 for the packed day at 16M/s. This calculation separates scheduled demand from measured dispatch. It cannot identify a specific sender bottleneck or account for provider shaping. A faster replay engine should demonstrate headroom on these same schedules, including the bursts, before another receiver comparison.
+
+#### Where time goes on the receiver
+
+The [separate perf recording](results/dal10/profile.tar.gz) covers the first 50M messages at 10M/s in throughput mode. We sampled CPU clock at 997 Hz, filtering to the receiver task on CPU 6 between the first and last decode batches. The kernel accounted for 3,652 of 4,985 UDP samples. Hot symbols included `do_syscall_64` (772), `do_recvmmsg` (202), `__skb_recv_udp` (196), `aa_inet_msg_perm` (191) and `_copy_from_user` (189). Polling includes substantial work on empty receives.
+
+For AF_XDP, 1,499 of 4,984 samples were in the kernel, including `do_syscall_64` (414), `do_sys_poll` (325), `xsk_poll` (199) and `i40e_xsk_wakeup` (129). The receiver counted 7,063,084 wakeup requests. The vDSO accounted for 1,666 samples even with per-message timing off. These counts describe CPU use, including idle deadline checks. They cannot attribute a fraction of packet latency to each symbol. The archive reports CPU 8 separately, including idle and unrelated tasks.
 
 ### Development measurements
 

@@ -1,4 +1,5 @@
 """Run TickRing over an already configured private link, with the coordinator on RX."""
+import gzip
 import ipaddress
 import json
 import os
@@ -14,6 +15,19 @@ from pathlib import Path
 PROBE = Path(__file__).with_name("inspect_link.py")
 PORT = 18000
 PRIVATE = [ipaddress.ip_network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "192.0.2.0/24")]
+
+
+def fixed_coalescing(report):
+    """Only restore explicit, fixed timers. Adaptive and unsupported modes are ambiguous."""
+    if not report or not re.search(r"^Adaptive RX:\s+off\s+TX:\s+off\s*$", report, re.M):
+        raise ValueError("disable adaptive RX and TX before requesting coalescing restoration")
+    timers = []
+    for name in ("rx-usecs", "tx-usecs"):
+        match = re.search(rf"^{name}:\s+(\d+)\s*$", report, re.M)
+        if not match:
+            raise ValueError(f"missing fixed {name}")
+        timers.append(int(match[1]))
+    return tuple(timers)
 
 
 def endpoint(cmd, namespace=None, ssh=None):
@@ -89,6 +103,10 @@ class Link:
         self.src, self.dst = tx["ip"], rx["ip"]
         self.ssh = tx.get("ssh")
         self.tx_ns, self.rx_ns = tx.get("netns"), rx.get("netns")
+        self.restore_coalescing = rx.get("restore_coalescing", False)
+        if type(self.restore_coalescing) is not bool:
+            raise ValueError("rx.restore_coalescing must be a boolean")
+        self.coalescing = None
         self.build, self.day = Path(tx.get("build", args.build)), Path(tx.get("day", args.day))
         self.queue, self.bind = cfg.get("queue", 0), cfg.get("bind", "copy")
         self.source_port = cfg.get("source_port", 18001)
@@ -130,10 +148,31 @@ class Link:
             return
         if self.queue not in hosts["rx"]["rx_queues"]:
             raise ValueError("requested RX queue does not exist")
+        if self.restore_coalescing:
+            report = hosts["rx"]["ethtool"]["-c"]
+            fixed_coalescing(report)
+            if self.coalescing is not None and report != self.coalescing:
+                raise ValueError("RX coalescing changed between inspections")
+            self.coalescing = report
         self.checksum = hosts["tx"]["tx_checksum"]
         mtu = min(h["mtu"] for h in hosts.values())
         self.payload = 1472 if mtu >= 1500 else 1422
         return hosts
+
+    def ensure_coalescing(self):
+        # i40e can reset timers on both XDP attach and detach. Use the
+        # initial validated NIC settings, never values supplied by a trial.
+        rx, tx = fixed_coalescing(self.coalescing)
+        query = self.rx("env", "LC_ALL=C", "ethtool", "-c", self.rx_device)
+        current = subprocess.check_output(query, text=True, timeout=5).strip()
+        if current != self.coalescing:
+            subprocess.run(self.rx("ethtool", "-C", self.rx_device, "adaptive-rx", "off",
+                                   "adaptive-tx", "off", "rx-usecs", rx, "tx-usecs", tx),
+                           check=True, timeout=5)
+            current = subprocess.check_output(query, text=True, timeout=5).strip()
+            if current != self.coalescing:
+                raise OSError("could not restore initial RX coalescing")
+        return current
 
     def hashes(self):
         output = subprocess.check_output(self.tx("sha256sum", "--", self.build / "itch-replay", self.day),
@@ -146,6 +185,25 @@ class Link:
         for side, command, dev in [("rx", self.rx, self.rx_device), ("tx", self.tx, self.tx_device)]:
             with (self.args.output / f"{side}-{name}.txt").open("w") as f:
                 subprocess.run(command("ethtool", "-S", dev), stdout=f, stderr=f, timeout=30)
+
+    def trial_snapshot(self, name):
+        # Keep only interrupts belonging to the data NIC. Record both hosts
+        # outside the replay window, including unsuccessful and warm-up runs.
+        if self.args.lab:
+            return
+        script = """
+            date -u +%FT%T.%NZ
+            ethtool -S "$1"
+            tc -s qdisc show dev "$1"
+            awk 'BEGIN { for (i=1; i<ARGC; i++) {
+                    sub(/^.*\\//, "", ARGV[i]); irq[ARGV[i] ":"]=1; delete ARGV[i]
+                 } }
+                 NR == 1 || $1 in irq' /sys/class/net/"$1"/device/msi_irqs/* < /proc/interrupts
+        """
+        for side, call, dev in [("rx", self.rx, self.rx_device), ("tx", self.tx, self.tx_device)]:
+            data = subprocess.check_output(call("sh", "-ec", script, "counters", dev), timeout=30)
+            with gzip.open(self.args.output / f"{name}-{side}.txt.gz", "wb") as f:
+                f.write(data)
 
     def run(self, case, path, offset):
         args = self.args
@@ -171,5 +229,17 @@ class Link:
         timeout = 120 + (case.count // case.rate if case.rate else 2)
         sender = self.tx("timeout", timeout + 240, "taskset", "-c", args.tx_cpu, *tx)
         receiver = self.rx("timeout", timeout + 120, "taskset", "-c", args.rx_cpu, *rx)
-        return run_pair(receiver, sender, self.checksum, case.mode, timeout + 15,
-                        ready=lambda: self.inspect(ready=True))
+        settings = {}
+
+        def ready():
+            self.inspect(ready=True)
+            if self.restore_coalescing:
+                settings["rx_coalescing_before_dispatch"] = self.ensure_coalescing()
+
+        try:
+            result = run_pair(receiver, sender, self.checksum, case.mode, timeout + 15, ready=ready)
+        finally:
+            if self.restore_coalescing:
+                self.ensure_coalescing()
+        result.args.update(settings)
+        return result

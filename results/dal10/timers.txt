@@ -1,0 +1,15 @@
+initial Adaptive RX: off  TX: off rx-usecs:	2 tx-usecs:	20
+['--bind', 'zero-copy']
+attached Adaptive RX: on  TX: on rx-usecs:	50 tx-usecs:	50
+checked Adaptive RX: off  TX: off rx-usecs:	2 tx-usecs:	20
+['xdp_mode native', 'xdp_action redirect', 'xdp_matched 0']
+detached Adaptive RX: on  TX: on rx-usecs:	50 tx-usecs:	50
+restored Adaptive RX: off  TX: off rx-usecs:	2 tx-usecs:	20
+changed endpoint fields []
+['--latency', '--udp']
+attached Adaptive RX: on  TX: on rx-usecs:	50 tx-usecs:	50
+checked Adaptive RX: off  TX: off rx-usecs:	2 tx-usecs:	20
+['xdp_mode native', 'xdp_action pass', 'xdp_matched 0']
+detached Adaptive RX: on  TX: on rx-usecs:	50 tx-usecs:	50
+restored Adaptive RX: off  TX: off rx-usecs:	2 tx-usecs:	20
+changed endpoint fields []
