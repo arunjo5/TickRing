@@ -53,6 +53,7 @@ class Workload:
     name: str
     count: int
     rate: int = 0  # Zero selects exchange time.
+    ingress: bool = False
 
     @property
     def latency(self):
@@ -60,6 +61,8 @@ class Workload:
 
     @property
     def mode(self):
+        if self.ingress:
+            return "ingress"
         if self.name == "verify":
             return "verify"
         return "latency" if self.latency else "throughput"
@@ -118,7 +121,52 @@ def receiver_rate(rx, case, elapsed, result, warmup):
             result["issues"].append("receiver interval too long")
 
 
-def assess(text, status, case, path, warmup=False, settings=None, link=None):
+def sender_distribution(tx, result, prefix, required=True):
+    """The archived UDP runs predate packet-weighted lateness histograms."""
+    keys = [f"{prefix}_p{q}_late_ns" for q in (50, 99, 999)]
+    mode, samples = prefix + "_percentile_mode", prefix + "_lateness_samples"
+    if not required and not any(k in tx for k in (*keys, mode, samples)):
+        return
+    p50, p99, p999 = (tx[k] for k in keys)
+    worst = tx[prefix + "_max_late_ns"]
+    thresholds = [tx[prefix + "_late_over_" + t] for t in ("10us", "100us", "1ms")]
+    if (tx[mode] != "histogram_upper_bound" or tx[samples] != tx["data_packets"] or
+            not 0 <= p50 <= p99 <= p999 <= worst or
+            not 0 <= thresholds[2] <= thresholds[1] <= thresholds[0] <= tx[samples] or
+            any(bool(n) != (worst > ns) for n, ns in zip(thresholds, (10000, 100000, 1000000)))):
+        raise ValueError(f"invalid {prefix} distribution")
+    result.update({k: tx[k] for k in keys})
+
+
+def tx_completion(tx, result, bind, queue):
+    """Check frame ownership including controls. Data timing ends before the end markers."""
+    elapsed = tx["elapsed_ns"]
+    if bind is None:
+        if any(k in tx for k in ("tx_backend", "tx_bind_mode", "tx_queue", "tx_submitted",
+                                 "tx_completed", "tx_invalid_descs", "tx_outstanding", "tx_data_drain_ns")):
+            raise ValueError("unexpected AF_XDP sender counters")
+        return elapsed
+    if (bind not in ("copy", "zero-copy") or tx["tx_backend"] != "af_xdp" or
+            tx["tx_bind_mode"] != bind or tx["tx_queue"] != queue):
+        raise ValueError("unexpected AF_XDP sender configuration")
+    frames = tx["data_packets"] + tx["heartbeats"] + tx["end_markers"]
+    if (tx["tx_submitted"] != frames or tx["tx_completed"] != frames or
+            tx["tx_invalid_descs"] != 0 or tx["tx_outstanding"] != 0):
+        raise ValueError("invalid TX completions")
+    drain = tx["tx_data_drain_ns"]
+    if not 0 <= drain < 2**63:
+        raise ValueError("invalid TX drain interval")
+    sender_distribution(tx, result, "tx_completion")
+    late, worst = tx["tx_completion_late_over_100us"], tx["tx_completion_max_late_ns"]
+    if late < result["late_packets"] or worst < result["max_late_ns"]:
+        raise ValueError("completion predates dispatch")
+    result.update(completion_late_packets=late, max_completion_late_ns=worst,
+                  tx_backend="af_xdp", tx_bind_mode=bind, tx_queue=queue, tx_data_drain_ns=drain,
+                  tx_completed_mps=tx["messages"] * 10**9 / (elapsed + drain))
+    return elapsed + drain
+
+
+def assess(text, status, case, path, warmup=False, settings=None, link=None, *, tx_bind=None, tx_queue=0):
     """Keep sender failures separate from loss. A clean receiver alone cannot certify a rate."""
     issues = []
     result = {"issues": issues, "exit": status}
@@ -126,7 +174,8 @@ def assess(text, status, case, path, warmup=False, settings=None, link=None):
         issues.append("replay failed")
     try:
         checksum = link.checksum if link else "software"
-        if "unscored_profile" in text or f"tx_checksum {checksum}" not in text.splitlines():
+        if (("unscored_profile" in text) != case.ingress or (case.ingress and path != "udp") or
+                f"tx_checksum {checksum}" not in text.splitlines()):
             raise ValueError("unexpected instrumentation or checksum mode")
         _, data = text.split("[sender]\n")
         sent, received = data.split(f"[{case.mode}]\n")
@@ -145,6 +194,16 @@ def assess(text, status, case, path, warmup=False, settings=None, link=None):
             raise ValueError("inconsistent sender lateness")
         result.update(sent_mps=tx["messages"] * 10**9 / elapsed, late_packets=late, packets=packets,
                       max_late_ns=worst)
+        if link:
+            # Older link manifests describe only the receiver's AF_XDP binding.
+            tx_bind, tx_queue = getattr(link, "tx_bind", None), getattr(link, "tx_queue", 0)
+        try:
+            completed = tx_completion(tx, result, tx_bind, tx_queue)
+            sender_distribution(tx, result, "sender", required=tx_bind is not None)
+        except (KeyError, ValueError, TypeError) as error:
+            # Still reconcile RX delivery when a failed sender reports partial counters.
+            issues.append(f"invalid TX counters ({error})")
+            completed = elapsed
         # Preserve sender evidence on loss even with old scripts that wrote
         # a unified diff of the two endpoint totals to stdout.
         rx = counters(received.partition("\n--- ")[0])
@@ -164,9 +223,16 @@ def assess(text, status, case, path, warmup=False, settings=None, link=None):
         if not warmup:
             if late * 10**6 > packets * LATE_PPM:
                 issues.append("sender late")
-            if worst > max(1_000_000, deadline - target):
+            elif result.get("completion_late_packets", 0) * 10**6 > packets * LATE_PPM:
+                issues.append("sender completion late")
+            stall = max(1_000_000, deadline - target)
+            if worst > stall:
                 issues.append("sender stall")
-            if elapsed > deadline:
+            elif result.get("max_completion_late_ns", 0) > stall:
+                issues.append("sender completion stall")
+            # A TX producer can submit on time but leave queued data behind.
+            # Apply the same duration budget to the entire data interval once.
+            if completed > deadline:
                 issues.append("sender overrun")
         if case.mode != "verify" and (tx["major_faults"] or rx["receiver_major_faults"]):
             issues.append("major fault")
@@ -208,22 +274,30 @@ def assess(text, status, case, path, warmup=False, settings=None, link=None):
         else:
             if rx["bind_mode"] != (link.bind if link else "copy"):
                 issues.append("unexpected XSK mode")
+            wakeup = getattr(link, "rx_wakeup", None)
+            if wakeup is not None and (rx.get("rx_wakeup") != wakeup or
+                                       (wakeup == "implicit" and rx.get("need_wakeups") != 0)):
+                issues.append("unexpected XSK wakeup mode")
             errors += ["checksum_errors", "invalid_frames", "rx_invalid_descs", "rx_ring_full",
                        "rx_fill_ring_empty_descs", "rx_dropped"]
         issues.extend(k for k in errors if rx[k])
         if status:
             return result  # Invalid receivers deliberately omit completion time and percentiles.
         if link:
-            receiver_rate(rx, case, elapsed, result, warmup)
+            receiver_rate(rx, case, completed, result, warmup)
         else:
             finish = rx["last_decode_batch_ns"] - tx["send_start_ns"]
             if finish < target:
                 raise ValueError("invalid receiver clock")
-            span = max(elapsed, finish)
-            result.update(completed_mps=case.count * 10**9 / span, drain_ns=span - elapsed)
-            if not case.latency and not warmup and elapsed <= deadline < span:
+            span = max(completed, finish)
+            result.update(completed_mps=case.count * 10**9 / span, drain_ns=max(0, finish - elapsed))
+            if not case.latency and not warmup and completed <= deadline < span:
                 issues.append("receiver backlog")
-        if case.latency:
+        if case.ingress:
+            from ingress import check_ingress
+            result.update(check_ingress(received, rx, packets))
+            result["unscored"] = True
+        elif case.latency:
             values = check_distribution(received, rx, case.count)
             if not issues and not warmup:
                 result.update(zip(QUANTILES, values))
@@ -242,6 +316,12 @@ def schedule(cases, rounds):
 
 
 def summarize(cases, rows, rounds):
+    if any(c.ingress for c in cases) or any(r.get("unscored") for r in rows):
+        raise ValueError("diagnostic runs cannot be scored")
+    senders = {(r.get("tx_backend", "udp"), r.get("tx_bind_mode"), r.get("tx_queue"))
+               for r in rows if not r["issues"]}
+    if len(senders) > 1:
+        raise ValueError("cannot combine different sender configurations")
     summary = {"latency_ns": {}, "rates": {}, "highest_tested_pass": dict.fromkeys(PATHS),
                "issues": {}, "tails_withheld": {}}
     blocked = set()
@@ -269,7 +349,8 @@ def summarize(cases, rows, rounds):
                 good = dict.fromkeys(PATHS, False)
             if all(good.values()):
                 withheld = [q for q, ppm in TAIL_PPM.items()
-                            if any(r["late_packets"] * 10**6 > ppm * r["packets"] for r in measured)]
+                            if any(r.get("completion_late_packets", r["late_packets"]) * 10**6 >
+                                   ppm * r["packets"] for r in measured)]
                 if withheld:
                     summary["tails_withheld"][case.name] = withheld
                 for path in PATHS:
@@ -283,6 +364,8 @@ def summarize(cases, rows, rounds):
                 if good[path] and path not in blocked:
                     eligible = [r for r in measured if r["path"] == path]
                     keys = ("completed_mps",) if "completed_mps" in eligible[0] else ("sent_mps", "rx_active_mps")
+                    if "tx_completed_mps" in eligible[0]:
+                        keys += ("tx_completed_mps",)
                     summary["highest_tested_pass"][path] = dict(
                         target_mps=case.rate, **{f"min_{k}": min(r[k] for r in eligible) for k in keys})
     return summary
@@ -342,6 +425,8 @@ def options():
     p.add_argument("--build", type=Path, default=ROOT / "build")
     p.add_argument("--link", type=Path, help="JSON describing an existing private test link")
     p.add_argument("--lab", action="store_true", help="allow VM devices with --link, development runs only")
+    p.add_argument("--ingress", action="store_true",
+                   help="unscored XDP arrival bins for --latency workloads over --link, using UDP RX only")
     p.add_argument("--probe", action="store_true", help="only check the private link with a small paired replay")
     p.add_argument("--verify-rate", type=int, default=5_000_000)
     p.add_argument("--host", help="physical CPU or VM host description when lscpu hides it")
@@ -368,6 +453,9 @@ def options():
     if not 64 <= a.ring_size <= 32768 or a.ring_size & (a.ring_size - 1):
         p.error("ring size must be a power of two in 64..32768")
     cpus = [a.tx_cpu, a.rx_cpu] + ([] if a.napi_cpu is None else [a.napi_cpu])
+    if a.ingress and (not a.link or a.probe or not a.latency or
+                      ("paced" in a.latency and a.limit >= 120 * a.latency_rate)):
+        p.error("--ingress requires --link, no --probe and --latency workloads under 120 seconds")
     if (a.probe or a.lab) and not a.link:
         p.error("--probe and --lab require --link")
     if not 1 <= a.verify_rate <= 10**9 or (a.link and a.napi_cpu is not None):
@@ -377,14 +465,34 @@ def options():
     return a
 
 
+def score_report(args, cases, rows, manifest):
+    summary = summarize(cases, rows, args.rounds)
+    summary["environment"] = {k: manifest[k] for k in ("cpu", "cpu_count", "kernel", "machine", "nic", "xdp", "clock")}
+    if "endpoints" in manifest:
+        for key in ("platform", "throughput", "payload", "tx_checksum"):
+            summary["environment"][key] = manifest[key]
+        if "sender" in manifest:  # Original Dallas manifests predate selectable senders.
+            summary["environment"]["sender"] = manifest["sender"]
+        if "rx_wakeup" in manifest:
+            summary["environment"]["rx_wakeup"] = manifest["rx_wakeup"]
+        for side, data in manifest["endpoints"].items():
+            summary["environment"][side] = {k: data[k] for k in
+                ("cpu", "cpu_id", "kernel", "driver", "pci_id", "mtu", "speed_mbps", "virtualization")}
+    summary["fixed_rate_messages"] = args.limit
+    summary["latency_rate_mps"] = args.latency_rate if "paced" in args.latency else None
+    summary["rounds_per_path"] = args.rounds
+    return summary
+
+
 def main():
     args = options()
     if digest(args.day) != DAY_SHA256:
         sys.exit("expected the pinned uncompressed 12302019 sample")
-    cases = [Workload(k, SLICES[k][2]) if k in SLICES else Workload(k, args.limit, args.latency_rate)
-             for k in args.latency]
-    cases.extend(Workload(f"rate-{r}", args.limit, r) for r in args.rates)
-    files_to_check = [args.build / f for f in ("udp-recv", "xdp-recv", "feed.bpf.o", "itch-replay")]
+    cases = [Workload(k, SLICES[k][2], ingress=args.ingress) if k in SLICES
+             else Workload(k, args.limit, args.latency_rate, args.ingress) for k in args.latency]
+    if not args.ingress:
+        cases.extend(Workload(f"rate-{r}", args.limit, r) for r in args.rates)
+    files_to_check = [args.build / f for f in ("udp-recv", "xdp-recv", "feed.bpf.o")]
     files_to_check.extend((Path(__file__), REPLAY, ROOT / "results/12302019.txt"))
     link = None
     if args.link:
@@ -393,11 +501,15 @@ def main():
         files_to_check.extend([args.link, PROBE, PROBE.with_name("link.py")])
         link = Link(args)
         hosts = link.inspect()
+        if args.ingress:
+            files_to_check.append(PROBE.with_name("ingress.py"))
         if not args.lab and not args.probe:
-            check_line_rate([*cases, Workload("verify", DAY_COUNT, args.verify_rate)], link.payload, hosts)
+            checks = [] if args.ingress else [Workload("verify", DAY_COUNT, args.verify_rate)]
+            check_line_rate([*cases, *checks], link.payload, hosts)
         tx_hashes = link.hashes()
         if tx_hashes["day"] != DAY_SHA256:
             sys.exit("incorrect replay file on TX")
+    files_to_check.append(args.build / (link.sender if link else "itch-replay"))
     hashes = {p: digest(p) for p in files_to_check}
     args.output.mkdir(parents=True)
     cpu = subprocess.check_output(["lscpu"], text=True, env={**os.environ, "LC_ALL": "C"})
@@ -417,11 +529,18 @@ def main():
             manifest["dirty"] = bool(subprocess.check_output(["git", "-C", str(ROOT), "status", "--porcelain"]))
         if not args.lab:
             manifest["cpu"] = hosts["rx"]["cpu"]
-        manifest.update(endpoints=hosts, tx_sha256=tx_hashes, tx_checksum=link.checksum,
+        manifest.update(endpoints=hosts, tx_sha256=tx_hashes, tx_checksum=link.checksum, rx_wakeup=link.rx_wakeup,
                         payload=link.payload, nic=f"{link.rx_device} ({hosts['rx']['driver']})",
                         platform="development" if args.lab else "physical link",
                         xdp=f"native, queue {link.queue}, {link.bind}, detached for UDP throughput",
                         throughput="independent TX dispatch and RX first-to-last batch intervals")
+        manifest["sender"] = dict(binary=link.sender, backend="udp", dispatch="send call return")
+        if link.tx_bind:
+            manifest["sender"] = dict(binary=link.sender, backend="af_xdp", bind=link.tx_bind,
+                                      queue=link.tx_queue, dispatch="TX publication and kick, no wire timestamp",
+                                      completion="TX completion ring through last data frame, before end markers")
+        if args.ingress:
+            manifest.update(unscored=True, clock="first data packet aligned, 1 ms bins at native XDP entry")
         link.snapshot("before")
     (args.output / "manifest.json").write_text(json.dumps(manifest, default=str, indent=2) + "\n")
     (args.output / "cpu.txt").write_text(cpu)
@@ -429,7 +548,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp, args.day.open("rb") as day, \
             (args.output / "trials.jsonl").open("w") as log:
         files = {}
-        if link:
+        if link and not args.ingress:
             # Catch steering, MTU and bind issues before spending a full trading day on each arm.
             checks = [Workload("probe", 100_000, 500_000)]
             if not args.probe:
@@ -449,7 +568,10 @@ def main():
                 day.seek(offset)
                 files[key] = Path(tmp) / (key + ".itch")
                 files[key].write_bytes(day.read(length))
-        for case, trial, path in schedule(cases, args.rounds):
+        trials = schedule(cases, args.rounds)
+        if args.ingress:
+            trials = ((c, t, "udp") for c in cases for t in range(args.rounds + 1))
+        for case, trial, path in trials:
             row = run(args, files, case, trial, path, link)
             rows.append(row)
             print(json.dumps(row), file=log, flush=True)
@@ -461,16 +583,10 @@ def main():
             sys.exit("link settings, sender binary or day changed, withholding summary")
     if any(digest(p) != h for p, h in hashes.items()):
         sys.exit("executables or harness changed during sweep, withholding summary")
-    summary = summarize(cases, rows, args.rounds)
-    summary["environment"] = {k: manifest[k] for k in ("cpu", "cpu_count", "kernel", "machine", "nic", "xdp", "clock")}
-    if link:
-        summary["environment"].update({k: manifest[k] for k in ("platform", "throughput", "payload", "tx_checksum")})
-        for side, data in hosts.items():
-            summary["environment"][side] = {k: data[k] for k in
-                ("cpu", "cpu_id", "kernel", "driver", "pci_id", "mtu", "speed_mbps", "virtualization")}
-    summary["fixed_rate_messages"] = args.limit
-    summary["latency_rate_mps"] = args.latency_rate if "paced" in args.latency else None
-    summary["rounds_per_path"] = args.rounds
+    if args.ingress:
+        print("Unscored arrival diagnostics saved in trials.jsonl. See ingress_bin_ms in the trial logs.")
+        return int(any(r["issues"] for r in rows))
+    summary = score_report(args, cases, rows, manifest)
     report = json.dumps(summary, indent=2)
     (args.output / "summary.json").write_text(report + "\n")
     print(report)

@@ -42,20 +42,22 @@ def number(path):
 
 def ready(device, peer):
     # XDP attachment may reset the NIC after the initial inspection.
-    # Require consecutive carrier samples and a resolved neighbour. A
-    # blocked ICMP reply is harmless if the Ethernet address was learned.
+    # A permanent ARP mapping survives a dead peer. Require an actual
+    # reply in that case. Dynamic resolution can work with ICMP blocked.
     deadline = time.monotonic() + 8
     stable = 0
     while time.monotonic() < deadline:
         stable = stable + 1 if number(NET / device / "carrier") == 1 else 0
         if stable >= 4:
-            run("ping", "-I", device, "-c", "1", "-W", "1", "-n", str(peer), optional=True)
+            reply = run("ping", "-I", device, "-c", "1", "-W", "1", "-n", str(peer), optional=True)
             rows = ip("-4", "neigh", "show", "to", str(peer), "dev", device)
-            if (any("lladdr" in r and {"REACHABLE", "PERMANENT"} & set(r["state"]) for r in rows)
+            states = {"REACHABLE"} if reply is None else {"REACHABLE", "PERMANENT"}
+            if (any("lladdr" in r and states.intersection(r["state"]) for r in rows)
                     and number(NET / device / "carrier") == 1):
                 return
         time.sleep(0.1)
-    raise SystemExit(f"{device}: no stable carrier or resolved peer after XDP setup")
+    raise SystemExit(f"{device}: need stable carrier and a reachable peer after XDP setup "
+                     "(permanent neighbors must answer ping)")
 
 
 def tuning(nic, cpu):

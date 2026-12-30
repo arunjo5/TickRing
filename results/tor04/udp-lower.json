@@ -1,0 +1,89 @@
+{
+  "latency_ns": {},
+  "rates": {
+    "12000000": {
+      "udp": true,
+      "xdp": true
+    },
+    "14000000": {
+      "udp": false,
+      "xdp": false
+    },
+    "15000000": {
+      "udp": false,
+      "xdp": false
+    }
+  },
+  "highest_tested_pass": {
+    "udp": {
+      "target_mps": 12000000,
+      "min_sent_mps": 11999998.457540471,
+      "min_rx_active_mps": 12000018.889091244
+    },
+    "xdp": {
+      "target_mps": 12000000,
+      "min_sent_mps": 11999998.695446432,
+      "min_rx_active_mps": 12000017.116578702
+    }
+  },
+  "issues": {
+    "rate-14000000": {
+      "udp": [
+        "sender late"
+      ],
+      "xdp": [
+        "sender late"
+      ]
+    },
+    "rate-15000000": {
+      "udp": [
+        "sender late"
+      ],
+      "xdp": [
+        "sender late"
+      ]
+    }
+  },
+  "tails_withheld": {},
+  "environment": {
+    "cpu": "Intel(R) Xeon(R) Silver 4210 CPU @ 2.20GHz",
+    "cpu_count": 40,
+    "kernel": "6.8.0-163-generic",
+    "machine": "x86_64",
+    "nic": "eth0 (i40e)",
+    "xdp": "native, queue 0, zero-copy, detached for UDP throughput",
+    "clock": "XDP entry to post-decode CLOCK_MONOTONIC",
+    "platform": "physical link",
+    "throughput": "independent TX dispatch and RX first-to-last batch intervals",
+    "payload": 1472,
+    "tx_checksum": "offload",
+    "sender": {
+      "binary": "itch-replay",
+      "backend": "udp",
+      "dispatch": "send call return"
+    },
+    "tx": {
+      "cpu": "Intel(R) Xeon(R) Silver 4210 CPU @ 2.20GHz",
+      "cpu_id": 6,
+      "kernel": "6.8.0-163-generic",
+      "driver": "i40e",
+      "pci_id": "8086:1589",
+      "mtu": 1500,
+      "speed_mbps": 10000,
+      "virtualization": "none"
+    },
+    "rx": {
+      "cpu": "Intel(R) Xeon(R) Silver 4210 CPU @ 2.20GHz",
+      "cpu_id": 6,
+      "kernel": "6.8.0-163-generic",
+      "driver": "i40e",
+      "pci_id": "8086:1589",
+      "mtu": 1500,
+      "speed_mbps": 10000,
+      "virtualization": "none"
+    }
+  },
+  "fixed_rate_messages": 268744780,
+  "latency_rate_mps": null,
+  "rounds_per_path": 2
+}

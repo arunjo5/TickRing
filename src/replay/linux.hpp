@@ -28,7 +28,7 @@ struct Fd {
     explicit Fd(int fd) : value(fd) {}
     Fd(const Fd&) = delete;
     Fd& operator=(const Fd&) = delete;
-    ~Fd() { ::close(value); }
+    ~Fd() { if (value >= 0) ::close(value); }
     const int value;
 };
 
@@ -142,19 +142,25 @@ struct Options : Endpoint {
     int timeout_ms = 30000;
 };
 
-inline Options options(int argc, char** argv, bool sender) {
+struct XskOptions {
+    unsigned queue = 0;
+    bool zero_copy = false;
+};
+
+inline Options options(int argc, char** argv, bool sender, XskOptions* xsk = nullptr) {
     if (argc < 4) {
         throw std::runtime_error(std::string("usage: ") + argv[0] +
             " FILE IPV4 PORT [--interface LOCAL_IPV4] [--session TEN_CHARS] [--limit MESSAGES]" +
             (sender ? " [--offset BYTES] [--device IFNAME --source-port N] [--speed FACTOR | --rate MSG_PER_SEC | --max]"
-                      " [--batch 1..64] [--payload 34..1472] [--gso] [--wait-start]"
+                      " [--batch 1..64] [--payload 34..1472] [--wait-start]"
+                      + std::string(xsk ? " --bind copy|zero-copy [--queue N]" : " [--gso]")
                     : " [--timeout-ms MS]"));
     }
     Options o{{}, argv[1]};
     o.endpoint.sin_family = AF_INET;
     o.endpoint.sin_addr = ipv4(argv[2]);
     o.endpoint.sin_port = htons(number<std::uint16_t>(argv[3], sender ? 1 : 0, 65535));
-    bool paced = false, has_interface = false;
+    bool paced = false, has_interface = false, binding = false, queue = false;
     for (int i = 4; i < argc; ++i) {
         const std::string_view key = argv[i];
         auto arg = [&] {
@@ -182,7 +188,15 @@ inline Options options(int argc, char** argv, bool sender) {
             o.batch = number<unsigned>(arg(), 1, max_batch);
         } else if (sender && key == "--wait-start") {
             o.wait_start = true;
-        } else if (sender && key == "--gso") {
+        } else if (xsk && key == "--bind" && !binding) {
+            const std::string_view mode(arg());
+            if (mode != "copy" && mode != "zero-copy") throw std::runtime_error("invalid --bind mode");
+            binding = true;
+            xsk->zero_copy = mode == "zero-copy";
+        } else if (xsk && key == "--queue" && !queue) {
+            xsk->queue = number<unsigned>(arg(), 0, 65535);
+            queue = true;
+        } else if (sender && !xsk && key == "--gso") {
             o.gso = true;
         } else if (sender && (key == "--max" || key == "--speed" || key == "--rate")) {
             if (paced) throw std::runtime_error("choose one pacing mode");
@@ -196,6 +210,9 @@ inline Options options(int argc, char** argv, bool sender) {
     }
     if (bool(o.device) != bool(o.source_port)) {
         throw std::runtime_error("use --device and --source-port together");
+    }
+    if (xsk && (!binding || !o.device || !has_interface || o.multicast())) {
+        throw std::runtime_error("AF_XDP TX requires unicast, --device, --interface, --source-port and --bind");
     }
     if (o.offset && !o.limit) throw std::runtime_error("--offset requires --limit");
     if (has_interface && !o.multicast() && !o.device) {

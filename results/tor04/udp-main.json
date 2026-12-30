@@ -1,0 +1,166 @@
+{
+  "latency_ns": {
+    "open": null,
+    "close": null,
+    "paced": {
+      "udp": {
+        "p50_ns": 3246.0,
+        "p99_ns": 5123.5,
+        "p999_ns": 12575.5
+      },
+      "xdp": {
+        "p50_ns": 1821.0,
+        "p99_ns": 2922.5,
+        "p999_ns": 4632.0
+      }
+    }
+  },
+  "rates": {
+    "16000000": {
+      "udp": false,
+      "xdp": false
+    },
+    "18000000": {
+      "udp": false,
+      "xdp": false
+    },
+    "20000000": {
+      "udp": false,
+      "xdp": false
+    },
+    "22000000": {
+      "udp": false,
+      "xdp": false
+    },
+    "24000000": {
+      "udp": false,
+      "xdp": false
+    }
+  },
+  "highest_tested_pass": {
+    "udp": null,
+    "xdp": null
+  },
+  "issues": {
+    "open": {
+      "udp": [
+        "sender late",
+        "sender stall"
+      ],
+      "xdp": [
+        "sender late",
+        "sender stall"
+      ]
+    },
+    "close": {
+      "udp": [
+        "sender late",
+        "sender overrun",
+        "sender stall"
+      ],
+      "xdp": [
+        "sender late",
+        "sender overrun",
+        "sender stall"
+      ]
+    },
+    "rate-16000000": {
+      "udp": [
+        "sender late",
+        "sender stall"
+      ],
+      "xdp": [
+        "sender late",
+        "sender stall"
+      ]
+    },
+    "rate-18000000": {
+      "udp": [
+        "sender late",
+        "sender stall"
+      ],
+      "xdp": [
+        "sender late",
+        "sender stall"
+      ]
+    },
+    "rate-20000000": {
+      "udp": [
+        "sender late",
+        "sender overrun",
+        "sender stall"
+      ],
+      "xdp": [
+        "sender late",
+        "sender overrun",
+        "sender stall"
+      ]
+    },
+    "rate-22000000": {
+      "udp": [
+        "sender late",
+        "sender overrun",
+        "sender stall"
+      ],
+      "xdp": [
+        "sender late",
+        "sender overrun",
+        "sender stall"
+      ]
+    },
+    "rate-24000000": {
+      "udp": [
+        "sender late",
+        "sender overrun",
+        "sender stall"
+      ],
+      "xdp": [
+        "sender late",
+        "sender overrun",
+        "sender stall"
+      ]
+    }
+  },
+  "tails_withheld": {},
+  "environment": {
+    "cpu": "Intel(R) Xeon(R) Silver 4210 CPU @ 2.20GHz",
+    "cpu_count": 40,
+    "kernel": "6.8.0-163-generic",
+    "machine": "x86_64",
+    "nic": "eth0 (i40e)",
+    "xdp": "native, queue 0, zero-copy, detached for UDP throughput",
+    "clock": "XDP entry to post-decode CLOCK_MONOTONIC",
+    "platform": "physical link",
+    "throughput": "independent TX dispatch and RX first-to-last batch intervals",
+    "payload": 1472,
+    "tx_checksum": "offload",
+    "sender": {
+      "binary": "itch-replay",
+      "backend": "udp",
+      "dispatch": "send call return"
+    },
+    "tx": {
+      "cpu": "Intel(R) Xeon(R) Silver 4210 CPU @ 2.20GHz",
+      "cpu_id": 6,
+      "kernel": "6.8.0-163-generic",
+      "driver": "i40e",
+      "pci_id": "8086:1589",
+      "mtu": 1500,
+      "speed_mbps": 10000,
+      "virtualization": "none"
+    },
+    "rx": {
+      "cpu": "Intel(R) Xeon(R) Silver 4210 CPU @ 2.20GHz",
+      "cpu_id": 6,
+      "kernel": "6.8.0-163-generic",
+      "driver": "i40e",
+      "pci_id": "8086:1589",
+      "mtu": 1500,
+      "speed_mbps": 10000,
+      "virtualization": "none"
+    }
+  },
+  "fixed_rate_messages": 268744780,
+  "latency_rate_mps": 5000000,
+  "rounds_per_path": 2
+}

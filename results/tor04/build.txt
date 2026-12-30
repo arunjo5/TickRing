@@ -1,0 +1,43 @@
+Both hosts, before first replay
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DTICKRING_XDP=ON
+cmake --build build --parallel 8
+GCC, Clang, libxdp, libbpf, perf, Python, distribution, Git and kernel
+13.3.0
+Ubuntu clang version 18.1.3 (1ubuntu1)
+1.4.2
+1.3.0
+perf version 6.8.12
+Python 3.12.3
+212992
+PRETTY_NAME="Ubuntu 24.04.5 LTS"
+git version 2.43.0
+6.8.0-163-generic
+
+29ba3141e29fc5f97503744bb0727fb5e4352cee6cad17005e1ebbd7eb5db9cc  SHA256SUMS
+056873d2d5993bfb170f0fc0a30b10f2abddc687b1aa1aae3f82136998cd3800  build/itch-replay
+4b2810ee087ea375514c272e7b044c135145955c6cba6daf8ce866acba39561d  build/xdp-replay
+2ee93921c7256daad4922ea1aada7692466fed0882fb9f8174d7a9819484bbc1  build/udp-recv
+6919727583e99aea8c9631f76eac758eb04eee37f78f2da811cdb230e147c49a  build/xdp-recv
+798584c82eb98812bd6a17c85a05c294e9333c0f53c302c5e9bbd928448037e8  build/pass.bpf.o
+ff561b1b70af26bf716127b852755072fe64373d2f317f225154edee1fae2b25  build/feed.bpf.o
+100% tests passed, 0 tests failed out of 19
+udp-recv passed receive queue overflow and UDP checksum checks
+xdp-recv passed receive queue overflow and UDP checksum checks
+xdp-replay passed wire, cancellation, bind mode, recycling and arrival checks
+udp-recv passed clean replay and injected fault checks
+xdp-recv passed clean replay and injected fault checks
+
+Both hosts after adding selectable RX wakeups, same build flags and tools
+c825ff59fecb9d9e0ac8958363f3798547b0ae4dccc1f5e334f4ef63f7fda217  TUNED-SHA256SUMS
+056873d2d5993bfb170f0fc0a30b10f2abddc687b1aa1aae3f82136998cd3800  build/itch-replay
+4b2810ee087ea375514c272e7b044c135145955c6cba6daf8ce866acba39561d  build/xdp-replay
+2ee93921c7256daad4922ea1aada7692466fed0882fb9f8174d7a9819484bbc1  build/udp-recv
+804cb47d5544cb3f1feafdeea2eaed48b7d8c3e8efbf55a5b594d600ac3affb0  build/xdp-recv
+798584c82eb98812bd6a17c85a05c294e9333c0f53c302c5e9bbd928448037e8  build/pass.bpf.o
+ff561b1b70af26bf716127b852755072fe64373d2f317f225154edee1fae2b25  build/feed.bpf.o
+100% tests passed, 0 tests failed out of 19
+udp-recv passed receive queue overflow and UDP checksum checks
+xdp-recv passed receive queue overflow and UDP checksum checks
+xdp-replay passed wire, cancellation, bind mode, recycling and arrival checks
+udp-recv passed clean replay and injected fault checks
+xdp-recv passed clean replay and injected fault checks

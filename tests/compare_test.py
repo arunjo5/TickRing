@@ -5,15 +5,16 @@ import shlex
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import call, patch
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
 from compare import (DAY_BYTES, DAY_COUNT, QUANTILES, ROOT, Workload, assess, check_line_rate,
                      counters, schedule, summarize)
 from link import Link, endpoint, fixed_coalescing, run_pair
+from inspect_link import ready
 
 RATE = Workload("rate-1000000", 1001, 1_000_000)
 LATENCY = Workload("paced", RATE.count, RATE.rate)
@@ -97,6 +98,12 @@ class Benchmark(unittest.TestCase):
             if path == "xdp":
                 self.assertTrue(score(queue=0)["issues"])
                 self.assertTrue(score(bind_mode="copy")["issues"])
+                link.rx_wakeup = "implicit"
+                self.assertIn("unexpected XSK wakeup mode", score()["issues"])
+                fields.update(rx_wakeup="implicit", need_wakeups=0)
+                self.assertFalse(score()["issues"])
+                self.assertTrue(score(rx_wakeup="explicit")["issues"])
+                self.assertTrue(score(need_wakeups=1)["issues"])
             tx["elapsed_ns"] = 2_000_000
             self.assertEqual(score(last_decode_batch_ns=2_000_105)["issues"], ["sender overrun"])
             self.assertIn("receiver interval too long", score(last_decode_batch_ns=2_003_100)["issues"])
@@ -120,15 +127,33 @@ class Benchmark(unittest.TestCase):
             args.link.write_text(json.dumps(cfg))
             link = Link(args)
             self.assertFalse(link.restore_coalescing)
+            self.assertEqual(link.sender, "itch-replay")
             args.link.write_text(json.dumps({**cfg, "rx": {**cfg["rx"], "restore_coalescing": "false"}}))
             with self.assertRaises(ValueError):
                 Link(args)
             cmd = ["sha256sum", "/a b/itch-replay", "file's name"]
             self.assertEqual(shlex.split(link.tx(*cmd)[-1]), endpoint(cmd))
-            for key, value in [("ip", "1.1.1.1"), ("ip", "10.1.1.3"), ("ssh", "-V")]:
-                args.link.write_text(json.dumps({**cfg, "tx": {**cfg["tx"], key: value}}))
+            for bad in [dict(ip="1.1.1.1"), dict(ip="10.1.1.3"), dict(ssh="-V"), dict(bind=None),
+                        dict(bind="auto"), dict(queue=0), dict(restore_coalescing=1),
+                        *(dict(bind="copy", queue=q) for q in (-1, 65536, True, "0"))]:
+                args.link.write_text(json.dumps({**cfg, "tx": {**cfg["tx"], **bad}}))
                 with self.assertRaises(ValueError):
                     Link(args)
+
+    def test_permanent_peer_needs_ping_after_attach(self):
+        for state, ping, valid in (("PERMANENT", None, False), ("PERMANENT", "reply", True),
+                                   ("REACHABLE", None, True), ("FAILED", "reply", False)):
+            with self.subTest(state=state, ping=ping), \
+                    patch("inspect_link.time.monotonic", side_effect=[0, 0, 1, 2, 3, 9]), \
+                    patch("inspect_link.time.sleep"), patch("inspect_link.number", return_value=1), \
+                    patch("inspect_link.ip", return_value=[{"state": [state], "lladdr": "peer"}]), \
+                    patch("inspect_link.run", return_value=ping) as command:
+                if valid:
+                    ready("data0", "10.42.0.2")
+                else:
+                    with self.assertRaisesRegex(SystemExit, "reachable peer"):
+                        ready("data0", "10.42.0.2")
+                command.assert_called_once()
 
     def test_coalescing_on_attach(self):
         initial = "Adaptive RX: off  TX: off\nrx-usecs:\t2\ntx-usecs:\t20"
@@ -138,7 +163,7 @@ class Benchmark(unittest.TestCase):
             with self.assertRaises(ValueError):
                 fixed_coalescing(invalid)
         link = Link.__new__(Link)
-        link.rx_device, link.rx_ns, link.coalescing = "eth0", None, initial
+        link.rx_device, link.rx_ns, link.coalescing = "eth0", None, {"rx": initial}
         with patch("link.subprocess.check_output") as query, patch("link.subprocess.run") as write:
             query.side_effect = [initial, reset, initial, reset, reset]
             self.assertEqual(link.ensure_coalescing(), initial)
@@ -148,6 +173,141 @@ class Benchmark(unittest.TestCase):
                              "off", "adaptive-tx", "off", "rx-usecs", "2", "tx-usecs", "20"]))
             with self.assertRaisesRegex(OSError, "could not restore"):
                 link.ensure_coalescing()
+
+    def test_xdp_sender_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = SimpleNamespace(link=Path(tmp) / "link.json", build=Path("/a b"), day=Path("/day"),
+                                   tx_cpu=2, rx_cpu=3, lab=True, wait="spin", batch=8, rcvbuf=4096)
+            cfg = dict(tx=dict(ip="10.1.1.2", device="feed", ssh="sender", bind="zero-copy",
+                               queue=2, restore_coalescing=True), rx=dict(ip="10.1.1.3", device="listen"))
+            args.link.write_text(json.dumps(cfg))
+            link = Link(args)
+            initial = "Adaptive RX: off  TX: off\nrx-usecs: 2\ntx-usecs: 20"
+            host = dict(mtu=1500, rx_queues=[0], tx_checksum="offload", ethtool={"-c": initial})
+            probe = SimpleNamespace(returncode=0, stdout=json.dumps(host))
+            with patch("link.subprocess.run", return_value=probe) as inspect:
+                link.inspect()
+                self.assertEqual(link.checksum, "software")
+                self.assertIn("/sys/class/net/feed/queues/tx-2", inspect.call_args.args[0][-1])
+                inspect.side_effect = [probe, probe, SimpleNamespace(returncode=1)]
+                with self.assertRaisesRegex(ValueError, "TX queue"):
+                    link.inspect()
+            with patch("link.subprocess.check_output", return_value="abc file\ndef day\n123 pass") as digest:
+                self.assertEqual(link.hashes(), {"xdp-replay": "abc", "day": "def", "pass.bpf.o": "123"})
+                self.assertIn("/a b/xdp-replay", shlex.split(digest.call_args.args[0][-1]))
+
+            def pair(rx, tx, checksum, mode, timeout, ready):
+                self.assertEqual(inspect.call_args_list, [call(ready=True)])
+                command = shlex.split(tx[-1])
+                self.assertIn("/a b/xdp-replay", command)
+                self.assertEqual(command[command.index("--bind") + 1], "zero-copy")
+                self.assertEqual(command[command.index("--queue") + 1], "2")
+                self.assertIn("/a b/udp-recv", rx)
+                ready()
+                return SimpleNamespace(args={})
+
+            with patch.object(link, "inspect") as inspect, patch("link.run_pair", side_effect=pair), \
+                    patch.object(link, "ensure_coalescing", return_value=initial) as restore:
+                row = link.run(RATE, "udp", 0)
+                self.assertEqual(inspect.call_args_list, [call(ready=True), call(ready=True)])
+                self.assertEqual(restore.call_args_list, [call("tx"), call("tx")])
+                self.assertEqual(row.args["tx_coalescing_before_dispatch"], initial)
+
+    def test_implicit_rx_wakeup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = SimpleNamespace(link=Path(tmp) / "link.json", build=Path("/build"), day=Path("/day"),
+                                tx_cpu=2, rx_cpu=3, ring_size=16384, wait="spin", batch=8, rcvbuf=4096)
+            cfg = dict(tx=dict(ip="10.1.1.2", device="feed", ssh="sender"),
+                       rx=dict(ip="10.1.1.3", device="listen", wakeup="implicit"))
+            a.link.write_text(json.dumps(cfg))
+            with self.assertRaisesRegex(ValueError, "zero-copy"):
+                Link(a)
+            a.link.write_text(json.dumps(dict(cfg, bind="zero-copy")))
+            link = Link(a)
+            link.payload, link.checksum = 1472, "offload"
+            with patch("link.run_pair", return_value=SimpleNamespace(args={})) as pair:
+                for path in ("xdp", "udp"):
+                    link.run(LATENCY, path, 0)
+                    rx, tx = pair.call_args.args[:2]
+                    self.assertEqual("--implicit-wakeup" in rx, path == "xdp")
+                    self.assertNotIn("--implicit-wakeup", tx[-1])
+
+    def test_ingress_is_never_scored(self):
+        case = Workload("paced", 1001, 1_000_000, ingress=True)
+        text = report(case, "udp").split("latency_samples")[0]
+        text += "unscored_profile ingress\ningress_samples 100\ningress_errors 0\n"
+        text += "ingress_bin_ms 0 50 60\ningress_bin_ms 1 50 40\n"
+        row = assess(text, 0, case, "udp")
+        self.assertFalse(row["issues"])
+        self.assertEqual(row["max_cumulative_gap_packets"], 10)
+        self.assertNotIn("p50_ns", row)
+        with self.assertRaisesRegex(ValueError, "diagnostic"):
+            summarize([case], [row], 2)
+        self.assertTrue(assess(text.replace("[ingress]", "[latency]"), 0, LATENCY, "udp")["issues"])
+        self.assertTrue(assess(text.replace("100\ningress_errors", "99\ningress_errors"), 0, case, "udp")["issues"])
+
+    def test_xdp_sender_completions(self):
+        link = SimpleNamespace(tx_device="feed", rx_device="listen", source_port=18001, tx_bind="zero-copy",
+                               tx_queue=2, checksum="software", queue=0, bind="copy")
+        # Submissions and completions include the three end markers. Timings exclude them.
+        tx = dict(tx_device="feed", source_port=18001, multicast_loop=0, input_offset_bytes=0, tx_backend="af_xdp",
+                  tx_bind_mode="zero-copy", tx_queue=2, tx_submitted=103, tx_completed=103,
+                  tx_invalid_descs=0, tx_outstanding=0, elapsed_ns=1001500, tx_data_drain_ns=501,
+                  sender_lateness_samples=100, sender_percentile_mode="histogram_upper_bound",
+                  sender_late_over_10us=2, sender_late_over_1ms=0, sender_p50_late_ns=999,
+                  sender_p99_late_ns=60000, sender_p999_late_ns=100001,
+                  tx_completion_lateness_samples=100, tx_completion_percentile_mode="histogram_upper_bound",
+                  tx_completion_late_over_10us=3, tx_completion_late_over_100us=1, tx_completion_late_over_1ms=0,
+                  tx_completion_max_late_ns=100003, tx_completion_p50_late_ns=1100, tx_completion_p99_late_ns=65000,
+                  tx_completion_p999_late_ns=100003)
+        rx = dict(rx_device="listen", first_decode_batch_ns=100,
+                  first_decode_batch_messages=1, last_decode_batch_ns=1000100)
+        for path in ("udp", "xdp"):
+            raw = report(RATE, path, tx, **rx)
+            clean = assess(raw, 0, RATE, path, link=link)
+            self.assertFalse(clean["issues"])
+            self.assertAlmostEqual(clean["tx_completed_mps"], 1001 * 10**9 / 1002001)
+            self.assertLess(clean["tx_completed_mps"], clean["sent_mps"])
+            self.assertEqual(clean["sender_p999_late_ns"], 100001)
+            slow = report(LATENCY, path, {**tx, "tx_data_drain_ns": 502}, **rx)
+            rejected = assess(slow, 0, LATENCY, path, link=link)
+            self.assertEqual(rejected["issues"], ["sender overrun"])
+            self.assertNotIn("p50_ns", rejected)
+            queued = report(LATENCY, path, {**tx, "tx_completion_late_over_100us": 2,
+                                            "tx_completion_p99_late_ns": 100003}, **rx)
+            rejected = assess(queued, 0, LATENCY, path, link=link)
+            self.assertEqual(rejected["issues"], ["sender completion late"])
+            self.assertNotIn("p50_ns", rejected)
+            stalled = report(RATE, path, {**tx, "tx_completion_late_over_1ms": 1,
+                                          "tx_completion_max_late_ns": 1000001,
+                                          "tx_completion_p999_late_ns": 1000001}, **rx)
+            self.assertEqual(assess(stalled, 0, RATE, path, link=link)["issues"], ["sender completion stall"])
+            for key, value in (("tx_backend", "udp"), ("tx_bind_mode", "copy"), ("tx_queue", 0),
+                               ("tx_submitted", 100), ("tx_completed", 102), ("tx_invalid_descs", 1),
+                               ("tx_outstanding", 1), ("tx_data_drain_ns", -1), ("tx_data_drain_ns", 502),
+                               ("tx_completion_lateness_samples", 99), ("tx_completion_late_over_100us", 0),
+                               ("sender_lateness_samples", 99), ("sender_p50_late_ns", 60001),
+                               ("sender_p999_late_ns", 100002), ("sender_late_over_10us", 0)):
+                bad = report(RATE, path, {**tx, key: value}, **rx)
+                self.assertTrue(assess(bad, 0, RATE, path, link=link)["issues"], key)
+            missing = raw.replace("tx_backend af_xdp\n", "")
+            self.assertTrue(assess(missing, 0, RATE, path, link=link)["issues"])
+            self.assertTrue(assess(raw, 0, RATE, path)["issues"])
+            failed = raw.replace("tx_completed 103", "tx_completed 102").replace("missing 0", "missing 1")
+            self.assertIn("missing", assess(failed, 1, RATE, path, link=link)["issues"])
+            shared = assess(report(RATE, path, tx), 0, RATE, path, tx_bind="zero-copy", tx_queue=2)
+            self.assertFalse(shared["issues"])
+            self.assertEqual(shared["completed_mps"], clean["tx_completed_mps"])
+            delayed = report(RATE, path, {**tx, "tx_data_drain_ns": 502})
+            late = assess(delayed, 0, RATE, path, tx_bind="zero-copy", tx_queue=2)
+            self.assertEqual(late["issues"], ["sender overrun"])
+            self.assertAlmostEqual(late["completed_mps"], 1001 * 10**9 / 1002002)
+        rows = [dict(clean, workload=c.name, path=p, trial=t) for c, t, p in schedule([RATE], 2)]
+        rated = summarize([RATE], rows, 2)["highest_tested_pass"]
+        self.assertEqual(rated["udp"]["min_tx_completed_mps"], clean["tx_completed_mps"])
+        rows[-1]["tx_bind_mode"] = "copy"
+        with self.assertRaisesRegex(ValueError, "different sender"):
+            summarize([RATE], rows, 2)
 
     def test_full_day_gate(self):
         case = Workload("verify", DAY_COUNT, 5_000_000)
@@ -309,6 +469,15 @@ class Benchmark(unittest.TestCase):
             result = summarize([LATENCY], rows, 2)["latency_ns"]["paced"]
             for path in ("udp", "xdp"):
                 self.assertEqual(result[path], dict(p50_ns=100, p99_ns=p99, p999_ns=p999))
+
+    def test_completion_lateness_withholds_both_tails(self):
+        rows = [dict(workload=LATENCY.name, path=p, trial=t, issues=[], packets=10000, late_packets=0,
+                     completion_late_packets=0, p50_ns=100, p99_ns=200, p999_ns=300)
+                for _, t, p in schedule([LATENCY], 2)]
+        rows[-1]["completion_late_packets"] = 2
+        result = summarize([LATENCY], rows, 2)["latency_ns"]["paced"]
+        for path in ("udp", "xdp"):
+            self.assertEqual(result[path], dict(p50_ns=100, p99_ns=200, p999_ns=None))
 
     def test_higher_pass_does_not_erase_loss(self):
         cases = [RATE, Workload("rate-2000000", 1001, 2_000_000)]

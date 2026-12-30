@@ -9,7 +9,7 @@ import shlex
 import subprocess
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 PROBE = Path(__file__).with_name("inspect_link.py")
@@ -103,12 +103,29 @@ class Link:
         self.src, self.dst = tx["ip"], rx["ip"]
         self.ssh = tx.get("ssh")
         self.tx_ns, self.rx_ns = tx.get("netns"), rx.get("netns")
-        self.restore_coalescing = rx.get("restore_coalescing", False)
-        if type(self.restore_coalescing) is not bool:
-            raise ValueError("rx.restore_coalescing must be a boolean")
-        self.coalescing = None
+        # tx.bind opts into AF_XDP independently of the top-level RX bind.
+        self.tx_bind = tx.get("bind")
+        self.tx_queue = tx.get("queue", 0)
+        if "bind" in tx and self.tx_bind not in ("copy", "zero-copy"):
+            raise ValueError("tx.bind must be copy or zero-copy")
+        if "queue" in tx and (not self.tx_bind or type(self.tx_queue) is not int or
+                              not 0 <= self.tx_queue <= 65535):
+            raise ValueError("tx.queue requires tx.bind and an integer in 0..65535")
+        self.sender = "xdp-replay" if self.tx_bind else "itch-replay"
+        self.restore_coalescing = []
+        self.coalescing = {}
+        for side, config in (("tx", tx), ("rx", rx)):
+            enabled = config.get("restore_coalescing", False)
+            if type(enabled) is not bool:
+                raise ValueError(f"{side}.restore_coalescing must be a boolean")
+            if enabled:
+                self.restore_coalescing.append(side)
         self.build, self.day = Path(tx.get("build", args.build)), Path(tx.get("day", args.day))
         self.queue, self.bind = cfg.get("queue", 0), cfg.get("bind", "copy")
+        self.rx_wakeup = rx.get("wakeup", "explicit")
+        if (self.rx_wakeup not in ("explicit", "implicit") or
+                (self.rx_wakeup == "implicit" and self.bind != "zero-copy")):
+            raise ValueError("rx.wakeup must be explicit, or implicit with zero-copy RX")
         self.source_port = cfg.get("source_port", 18001)
         if self.src == self.dst or not any(all(ipaddress.IPv4Address(ip) in net for ip in (self.src, self.dst))
                                               for net in PRIVATE):
@@ -148,37 +165,46 @@ class Link:
             return
         if self.queue not in hosts["rx"]["rx_queues"]:
             raise ValueError("requested RX queue does not exist")
-        if self.restore_coalescing:
-            report = hosts["rx"]["ethtool"]["-c"]
+        if self.tx_bind:
+            queue = f"/sys/class/net/{self.tx_device}/queues/tx-{self.tx_queue}"
+            if subprocess.run(self.tx("test", "-d", queue), timeout=15).returncode:
+                raise ValueError("requested TX queue does not exist")
+        for side in self.restore_coalescing:
+            report = hosts[side]["ethtool"]["-c"]
             fixed_coalescing(report)
-            if self.coalescing is not None and report != self.coalescing:
-                raise ValueError("RX coalescing changed between inspections")
-            self.coalescing = report
-        self.checksum = hosts["tx"]["tx_checksum"]
+            if side in self.coalescing and report != self.coalescing[side]:
+                raise ValueError(f"{side} coalescing changed between inspections")
+            self.coalescing[side] = report
+        # The frame builder computes both checksums regardless of NIC features.
+        self.checksum = "software" if self.tx_bind else hosts["tx"]["tx_checksum"]
         mtu = min(h["mtu"] for h in hosts.values())
         self.payload = 1472 if mtu >= 1500 else 1422
         return hosts
 
-    def ensure_coalescing(self):
+    def ensure_coalescing(self, side="rx"):
         # i40e can reset timers on both XDP attach and detach. Use the
         # initial validated NIC settings, never values supplied by a trial.
-        rx, tx = fixed_coalescing(self.coalescing)
-        query = self.rx("env", "LC_ALL=C", "ethtool", "-c", self.rx_device)
+        baseline = self.coalescing[side]
+        rx, tx = fixed_coalescing(baseline)
+        command, device = (self.tx, self.tx_device) if side == "tx" else (self.rx, self.rx_device)
+        query = command("env", "LC_ALL=C", "ethtool", "-c", device)
         current = subprocess.check_output(query, text=True, timeout=5).strip()
-        if current != self.coalescing:
-            subprocess.run(self.rx("ethtool", "-C", self.rx_device, "adaptive-rx", "off",
+        if current != baseline:
+            subprocess.run(command("ethtool", "-C", device, "adaptive-rx", "off",
                                    "adaptive-tx", "off", "rx-usecs", rx, "tx-usecs", tx),
                            check=True, timeout=5)
             current = subprocess.check_output(query, text=True, timeout=5).strip()
-            if current != self.coalescing:
-                raise OSError("could not restore initial RX coalescing")
+            if current != baseline:
+                raise OSError(f"could not restore initial {side} coalescing")
         return current
 
     def hashes(self):
-        output = subprocess.check_output(self.tx("sha256sum", "--", self.build / "itch-replay", self.day),
+        files = {self.sender: self.build / self.sender, "day": self.day}
+        if self.tx_bind == "zero-copy":
+            files["pass.bpf.o"] = self.build / "pass.bpf.o"
+        output = subprocess.check_output(self.tx("sha256sum", "--", *files.values()),
                                          text=True, timeout=300)
-        binary, day = [line.split()[0] for line in output.splitlines()]
-        return {"itch-replay": binary, "day": day}
+        return dict(zip(files, (line.split()[0] for line in output.splitlines()), strict=True))
 
     def snapshot(self, name):
         # Cumulative driver counters are diagnostic. Some NICs account redirected packets differently.
@@ -205,7 +231,7 @@ class Link:
             with gzip.open(self.args.output / f"{name}-{side}.txt.gz", "wb") as f:
                 f.write(data)
 
-    def run(self, case, path, offset):
+    def run(self, case, path, offset, *, tx_prefix=()):
         args = self.args
         session = secrets.token_hex(5)
         udp = path == "udp"
@@ -215,31 +241,39 @@ class Link:
             rx = [args.build / "xdp-recv", self.rx_device, self.dst, PORT,
                   "--queue", self.queue, "--xdp-mode", "native"]
             rx += ["--udp"] if udp else ["--bind", self.bind, "--ring-size", args.ring_size]
+            if not udp and self.rx_wakeup == "implicit":
+                rx.append("--implicit-wakeup")
         if udp:
             rx += ["--rcvbuf", args.rcvbuf]
-        if case.latency:
+        if case.ingress:
+            rx += ["--arrival-bins", case.rate or "exchange"]
+        elif case.latency:
             rx += ["--latency"]
         if case.mode == "verify":
             rx += ["--verify", args.day]
         rx += ["--session", session, "--wait", args.wait, "--batch", args.batch, "--expect", case.count]
         pacing = ["--rate", case.rate] if case.rate else ["--speed", 1]
-        tx = [self.build / "itch-replay", self.day, self.dst, PORT, "--device", self.tx_device,
+        tx = [self.build / self.sender, self.day, self.dst, PORT, "--device", self.tx_device,
               "--interface", self.src, "--source-port", self.source_port, "--payload", self.payload,
               "--wait-start", "--session", session, "--offset", offset, "--limit", case.count, *pacing]
+        if self.tx_bind:
+            # Raw frames need a resolved neighbour before the sender can prepare.
+            # Also recheck both ports after attachment, immediately before 'go'.
+            self.inspect(ready=True)
+            tx += ["--bind", self.tx_bind, "--queue", self.tx_queue]
         timeout = 120 + (case.count // case.rate if case.rate else 2)
-        sender = self.tx("timeout", timeout + 240, "taskset", "-c", args.tx_cpu, *tx)
+        sender = self.tx("timeout", timeout + 240, *tx_prefix, "taskset", "-c", args.tx_cpu, *tx)
         receiver = self.rx("timeout", timeout + 120, "taskset", "-c", args.rx_cpu, *rx)
         settings = {}
 
         def ready():
             self.inspect(ready=True)
-            if self.restore_coalescing:
-                settings["rx_coalescing_before_dispatch"] = self.ensure_coalescing()
+            for side in self.restore_coalescing:
+                settings[f"{side}_coalescing_before_dispatch"] = self.ensure_coalescing(side)
 
-        try:
+        with ExitStack() as restore:
+            for side in self.restore_coalescing:
+                restore.callback(self.ensure_coalescing, side)
             result = run_pair(receiver, sender, self.checksum, case.mode, timeout + 15, ready=ready)
-        finally:
-            if self.restore_coalescing:
-                self.ensure_coalescing()
         result.args.update(settings)
         return result

@@ -1,6 +1,6 @@
 # TickRing design
 
-The [bare-metal results](#dallas-hardware-checks) and [replay evidence](results/dal10/README.md) cover native zero-copy on 10 GbE. The VM experiments below document development decisions.
+The [Toronto comparison](#toronto-hardware-checks) tests a zero-copy replay engine against the socket sender. The [Dallas comparison](#dallas-hardware-checks) established the socket baseline. Both use native XDP on 10 GbE. VM experiments below document development decisions.
 
 ## Where decoding begins
 
@@ -616,3 +616,137 @@ A follow-up on the same multicast setup with 3 GiB traced `napi:napi_poll` on th
 A diagnostic AF_XDP build counted visible descriptors at the first successful peek after each empty poll. In libxdp 1.4.2 the refreshed producer index minus the first descriptor index gives the count before the application batch cap. Exactly 64 descriptors were visible at 74.7% and 74.8% of transitions in two closing replays. The same count occurred at 0.3% and 0.4% of transitions on the first 3M messages packed at a requested 3M/s. All four runs missed pacing. This distinguishes what the application sees from how many descriptors it chooses to consume. The diagnostic counters stay out of scored builds.
 
 We also tried receive batches of 1, 2, 4 and 8 twice per path on a 3M-message prefix at a requested 10M/s. All 16 trials missed pacing, so we kept eight on both paths. Copying outgoing payloads into contiguous buffers and checking idle time less often showed no reliable advantage under load.
+
+## AF_XDP replay
+
+The [Dallas trials](results/dal10/README.md) left both receiver ceilings open. The socket sender missed its 18M/s schedule even when all messages arrived. We added a second sender, keeping the sender fixed while alternating receivers in each sweep. The Dallas results above all use `sendmmsg`.
+
+### Where the sender spends time
+
+All measurements below are development runs on an Apple M5 Pro running Lima, four ARM64 vCPUs, 14 GiB, Ubuntu 24.04.5, Linux 6.8.0-155-generic, GCC 13.3 Release, libxdp 1.4.2 and libbpf 1.3.0. CPU 2 replays the pinned 12302019 file to CPU 3 over isolated unicast veth, MTU 1500, software checksums. Sender batches cap at 32, receiver batches at eight. TX uses UDP or AF_XDP copy. The sender lab holds RX at polling UDP with XDP detached. [Commands and raw logs](results/sender-vm/README.md) include failures.
+
+1. **Profile the original.** On the first 5M messages at 18M/s, both measured runs of `7442207` dispatched all 104,209 packets within 100 µs of their deadlines. The one-second close had 870 and 3,229 packets over that threshold out of 1,010,803. A separate 997 Hz CPU-clock profile at the close found 100 of 997 samples in `__local_bh_enable_ip` and 69 in `__arch_copy_from_user`. That profiled run had 232,805 late packets. We filter samples to the data interval, exclude setup and never score a profile. A short VM run cannot explain the hardware stall.
+2. **Separate packet construction from kernel work.** The [frame builder](src/replay/frame.hpp) caches Ethernet, IPv4 and UDP fields and partial checksum sums. It writes the Mold header and copies the original length-prefixed records once into the selected UMEM frame. IPv4 uses DF, and a computed zero UDP checksum is sent as 0xffff. The original sender keeps its scatter/gather layout. At a requested 38M/s on the first 20M messages, kernel `memmove` still took 119 of 525 AF_XDP TX samples in copy mode. Both senders failed pacing at that target. Hardware zero-copy needs its own test.
+3. **Tune against the same schedule.** We tried preparation limits of 32, 8, 8, 32 in order, with two measured trials per sender and workload in each sweep. At 24M/s on the 20M prefix, UDP passed 3/4 with 32 and 1/4 with eight. AF_XDP passed 4/4 and 2/4 respectively. At the close, median AF_XDP p99.9 dispatch lateness over all four runs was 25,855 ns with 32 and 71,807 ns with eight. We kept 32. Repetitions varied substantially, including a separate sweep where both senders missed 32M/s twice.
+
+### Ownership and pacing
+
+- The [shared dispatch loop](src/replay/dispatch.hpp) constructs the next batch and releases only its due prefix. An interrupted or partial socket send advances by the accepted count. A TX wakeup retry only kicks published descriptors. Linux [generic XSK transmission](https://github.com/torvalds/linux/blob/v6.8/net/xdp/xsk.c) can report `EBUSY` on a dropped packet even after completion. We fail that trial. Heartbeats use their own frame so they cannot overwrite prepared packets during a long exchange gap.
+- The pinned TX thread touches UMEM before the start barrier. Choose a CPU local to the port and check placement on hardware. The [4096-frame pool](src/replay/tx_frames.hpp) uses 4096-byte chunks. Its free list follows returned addresses, including out-of-order completions. Only the transition from submitted to completed permits reuse. Both the data drain and the final drain after three end markers are bounded. The runner reconciles all submissions and completions with receiver sequence and control counts.
+- [AF_XDP TX](src/xdp_replay.cpp) forces the selected mode and checks `XDP_OPTIONS_ZEROCOPY`. For native zero-copy it attaches an FD-owned XDP_PASS program and supplies 8192 disjoint receive frames to the FILL ring. This leaves RX traffic such as ARP with Linux while enabling the driver's XDP rings. The [i40e driver](https://github.com/torvalds/linux/blob/v6.8/drivers/net/ethernet/intel/i40e/i40e_xsk.c) can schedule TX through NAPI. The coordinator checks the link after attach, then TX refreshes both MAC addresses before timing.
+- **Dispatch lateness** is the positive difference between the absolute deadline and the clock read just after the send call or descriptor publication and required wakeup. Each packet in a submitted prefix shares one observation. We keep exact threshold counts and maximum, and nearest-rank histogram upper bounds with seven significant bits for p50, p99 and p99.9. These samples are per packet. Decode latency is per message.
+- **Completion lateness** uses the first observation of each completed data frame, matched to its own deadline. We check the completion ring during pacing gaps, when preparing a new batch and on drain. It includes polling delay, preemption and driver batching. It can conservatively reject a run. The same stall, late-packet and tail gates apply through completion, including the 100 ppm allowance for p99.9. The 0.1% elapsed-time budget includes the final data drain. Neither timestamp measures wire departure.
+- **Arrival shape** is an independent, unscored [XDP entry diagnostic](bench/LINK.md#check-the-offered-traffic). The receiver reconstructs packet deadlines and compares one-millisecond packet counts after aligning the first packet. In the first 20M-message trial at 18M/s, AF_XDP TX produced a peak of 1,204 arrivals against 651 planned. A repeat peaked at 652. The first run also failed dispatch pacing. This test can expose catch-up bursts without synchronized clocks. Constant offsets and motion inside a bin remain invisible.
+
+### Full-day sender checks
+
+Before adding per-packet completion timing we interleaved both senders against the same UDP receiver. All eight measured runs delivered all 268,744,780 messages. Both senders passed twice at 16M/s. At 18M/s one AF_XDP run finished in 14,930,266,647 ns against 14,930,265,556 ns scheduled, yet 158,990 packets were over 100 µs late and the worst dispatch was 81,904,599 ns late. No major sender faults or waits for free frames were recorded. The cause is unresolved. That trial fails regardless of average rate.
+
+With completion timing enabled, both receivers passed the full-day reference check at a requested 10M/s. Each reconstructed 8,251,407,909 bytes and matched 268,744,780 decoded records. Each sender run sampled 5,746,639 data completions, and reconciled 5,746,668 frames including 26 heartbeats and three end markers. Invalid and outstanding descriptors, gaps and duplicates were all zero.
+
+On a separate 20M-message prefix at 5M/s, native XDP entry to post-decode latency in ns was 1,334 / 2,187.5 / 11,812 for UDP pass and 958 / 1,645.5 / 10,063 for AF_XDP redirect in copy mode (p50 / p99 / p99.9, medians of two runs after warm-up). With timing off at 18M/s one of the two trials feeding AF_XDP missed the dispatch stall gate at 1,870,132 ns. The receiver check cannot establish either hardware limit.
+
+## Toronto hardware checks
+
+Two IBM Classic bare-metal hosts in Toronto 4, each with two Xeon Silver 4210 CPUs, Ubuntu 24.04.5, Linux 6.8.0-163-generic, GCC 13.3 Release, libbpf 1.3.0 and libxdp 1.4.2. The private link uses Intel X710-T4 ports (`i40e`, 10 GbE, MTU 1500), one combined queue, 2,048 RX and TX descriptors, fixed 2/20 µs RX/TX moderation and pause off. Each host polls on CPU 6 with queue interrupts on CPU 8, both local to the NIC. Automatic NUMA balancing was off on both hosts. [Commands, settings and logs](results/tor04/README.md) include the rejected runs.
+
+### Did the new sender keep up?
+
+For each sender we observed arrivals independently with native XDP pass into the same UDP receiver. Here are both trials after warm-up on the first 20M messages at 18M/s, with a scheduled peak of 651 packets/ms. Each row lists the two observations in order. These diagnostics have no decode latency scores.
+
+| Sender | Dispatches over 100 µs late | Completions observed over 100 µs late | Peak packets/ms at XDP | Minimum packets shifted between ms bins |
+| --- | ---: | ---: | ---: | ---: |
+| UDP `sendmmsg`, checksum offload | 192,298 / 188,093 | unavailable | 458 / 462 | 14,331 / 14,849 |
+| AF_XDP native zero-copy, software checksums | 0 / 0 | 20 / 6 | 655 / 653 | 1,238 / 1,183 |
+
+The socket sender spread out the load. At the close it took over 1.92 s for a one-second slice. The zero-copy sender met the dispatch and completion criteria at both the open and close. Loss invalidated both arrival histograms for those bursts. At the other extreme, the sparse 500k/s probe saw 1,738 of 1,994 completions more than 100 µs late in each arm despite zero late dispatches and complete delivery. A probe tests the link only. Completion observation includes notification and polling delay. We lack hardware departure timestamps and cannot certify sub-millisecond wire timing.
+
+### Decode latency and delivery
+
+Both receivers matched the independent decoder on all 268,744,780 records at a requested 10M/s in the verification step. The following paired results use the zero-copy sender. Both readers spin and take up to eight datagrams at once. UDP uses `recvmmsg` with a 32 MiB effective buffer. AF_XDP uses native zero-copy redirect with a 16,384-slot RX ring. The timestamp is taken at native XDP entry on the same port for both paths. This excludes everything before the driver invokes XDP, including time waiting for interrupt service. The last timestamp follows each message's decode. One warm-up per path precedes two measured runs per path in mirrored order.
+
+| Full day at 5M messages/s | p50 ns | p99 ns | p99.9 ns |
+| --- | ---: | ---: | ---: |
+| UDP pass, trials 1 / 2 | 3,234 / 3,255 | 5,161 / 5,124 | 12,581 / 12,415 |
+| AF_XDP redirect, trials 1 / 2 | 1,829 / 1,832 | 2,979 / 2,990 | 4,648 / 4,642 |
+
+There were zero dispatches over 100 µs late and 3–6 late completion observations per 5,746,639 data packets in each measured run. These four runs support a comparison on these machines. Two repetitions per arm give little information about variation across machines or days.
+
+Throughput uses separate replays with per-message timing off and XDP detached on UDP RX. At 16M and 18M messages/s both receivers passed. At 20M, 22M and 24M the socket path passed and AF_XDP lost messages. At 20M the two measured AF_XDP trials lost 38,051 and 32,694 messages. The corresponding sender completion counts over 100 µs late were 32 and 8. At 24M even the successful UDP trials had 3,342 and 3,280 late completion observations. These pass the 1% throughput gate but would fail the tighter 100 ppm p99.9 condition for latency. No receiver ceiling follows from a failed point alone.
+
+### Locating the burst loss
+
+Exchange-time replay groups only records with the same timestamp, so the close puts 1,013,496 messages in 1,010,803 data packets. The sample contains no original datagram boundaries. Under this reconstruction both paths reported gaps at the open and close. We withhold latency for both.
+
+Attachment and teardown can reset driver counters. We repeated each burst once per receiver in [a separate diagnostic](results/tor04/counters.py). It reads port counters after attachment, waits three seconds after replay for driver updates, then reads them again before either program detaches. The table includes all control frames. In every row TX submissions, completions, TX port unicast and RX port unicast all agreed. The RX port count minus `xdp_matched` exactly equalled the increase in `rx_missed_errors`.
+
+| Burst and receiver | Frames at both ports | Frames missed before XDP | ITCH messages missing |
+| --- | ---: | ---: | ---: |
+| Open, UDP pass | 349,245 | 1,305 | 1,358 |
+| Open, AF_XDP redirect | 349,245 | 1,597 | 1,607 |
+| Close, UDP pass | 1,010,806 | 266,851 | 267,531 |
+| Close, AF_XDP redirect | 1,010,806 | 329,960 | 330,735 |
+
+These four runs locate the shortfall at the receiving NIC before XDP. See the [i40e statistics mapping](https://github.com/torvalds/linux/blob/v6.8/drivers/net/ethernet/intel/i40e/i40e_main.c#L920-L927) and [Linux counter definitions](https://docs.kernel.org/networking/statistics.html). They cannot separate driver service time, queue pressure and the arrival pattern. We do not assign every failed full-day trial to this cause.
+
+### CPU profiles on the physical link
+
+We sampled CPU time with perf at 997 Hz in [separate replays](results/tor04/README.md). The sender reports cover the sending thread on CPU 6 from dispatch start through data drain. They exclude file preparation, the receiver, idle time on other cores and interrupt work on CPU 8. Values are kernel samples divided by all samples in that thread. The receiver was always UDP, with XDP pass on the bursts and XDP detached for the packed run.
+
+| Workload | Socket sender | Zero-copy sender |
+| --- | ---: | ---: |
+| Open | 689 / 995 | 73 / 996 |
+| Close | 1,908 / 1,915 | 198 / 996 |
+| First 100M messages, 18M/s | 5,118 / 5,538 | 424 / 5,538 |
+
+On the packed run, socket samples included `xas_move_index` (628), `rep_movs_alternative` (455) and `xas_find` (334). With AF_XDP, the IRQ core separately sampled `__xsk_tx_peek_release_desc_batch` 120 times. Moving TX work off the calling thread changes where to look for it. The profile does not measure total cycles saved. Socket TX missed pacing throughout, and zero-copy TX exposed receive loss on both bursts. Only the packed zero-copy profile passed the normal checks.
+
+For the closing burst we also sampled the receiving host with zero-copy TX, native XDP entry stamps and the original 2,048-descriptor configuration. This window starts 50 ms after the coordinator's last RX timer check and ends 900 ms later on the same host. It approximates the middle of the burst. On UDP, 774 of 897 samples on CPU 6 were in the kernel, including 107 in `udp_rmem_release` and 53 in `__skb_recv_udp`. CPU 8 had 87 samples in `__udp_enqueue_schedule_skb` and 49 in `fib_table_lookup`. AF_XDP had 560 kernel samples out of 898 on CPU 6, including 104 in `do_sys_poll` and 102 in `i40e_xsk_wakeup`. That much polling in the kernel motivated a direct bind-flag comparison.
+
+### Who wakes the RX queue?
+
+With `XDP_USE_NEED_WAKEUP`, the receiver checks the FILL flag and calls `poll(0)` when asked. The [i40e RX path](https://github.com/torvalds/linux/blob/v6.8/drivers/net/ethernet/intel/i40e/i40e_xsk.c#L480-L496) can request a wakeup on a refill failure or when two queue indices coincide. A wakeup count alone does not diagnose UMEM starvation. Without the flag the driver handles progress. This changes the RX bind only. TX still uses explicit wakeups and accounts for completions.
+
+We changed one setting at a time and repeated the baseline last. Each row is one unscored trial per cell with the zero-copy sender, identical CPU placement and 2 µs RX moderation unless specified. These are **missing ITCH messages**, including gaps caught before XDP. The burst tests use native XDP pass or redirect. Packed replay uses AF_XDP RX without timestamps.
+
+| Change | UDP open | AF_XDP open | UDP close | AF_XDP close | AF_XDP full day at 24M/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 1,475 | 1,452 | 275,804 | 323,240 | 250,422 |
+| 8,160 hardware RX descriptors | 0 | 0 | 305,789 | 316,449 | 163,229 |
+| 10 µs RX moderation | 1,257 | 116,289 | 257,982 | 744,160 | 131,680,897 |
+| 2,048 userspace RX slots | 1,501 | 2,140 | 253,656 | 322,507 | 231,496 |
+| Implicit RX wakeups | 1,397 | 0 | 259,915 | 0 | 0 |
+| Baseline restored | 1,413 | 1,535 | 271,068 | 319,845 | 259,974 |
+
+The first packed baseline issued 11,879,476 wakeup calls. The implicit run issued zero, and restoring the original bind brought back 11,868,232. We kept explicit wakeups as the portable default and exposed [implicit RX wakeups](src/xdp/socket.hpp) for zero-copy. We selected the deeper hardware ring for **both** paths because both delivered the opening burst with it. It did not fix the closing burst by itself. The maximum depth is specific to this NIC. The controlled runs screen tuning choices, and only the subsequent paired sweep can establish scores.
+
+### Final paired sweep
+
+We set the receiver's hardware ring to 8,160 descriptors for both paths, enabled implicit wakeups only on AF_XDP RX, and repeated the full-day checks. TX remained native zero-copy. The two transmitters, both BPF programs and standalone UDP receiver were byte-identical to the first builds. Only the AF_XDP receiver executable changed to support selectable wakeups. It also runs the UDP pass latency test. Everything else follows the [Toronto setup](#toronto-hardware-checks). The [checker](results/tor04/check.py) confirms that only CPU 8 accumulated data-queue interrupts and every recorded pause counter was zero. Port snapshots can miss counter resets during teardown.
+
+The following numbers are medians of the two measured runs after warm-up, in ns from native XDP entry to each decoded message. The full day used fixed-rate packing at 5M messages/s. The opening second used the exchange timestamps of 527,644 messages, grouped into 349,242 data packets.
+
+| Workload and receiver | p50 | p99 | p99.9 |
+| --- | ---: | ---: | ---: |
+| Full day, UDP pass | 3,309 | 5,222.5 | 11,506.5 |
+| Full day, AF_XDP redirect | 1,785 | 2,760.5 | 4,717 |
+| Open, UDP pass | 5,875.5 | 11,742.5 | 26,672.5 |
+| Open, AF_XDP redirect | 1,123 | 3,472.5 | 4,701.5 |
+
+The main gain from tuning was delivery under load. Relative to the first zero-copy TX sweep, AF_XDP p99 at 5M/s improved from 2,984.5 to 2,760.5 ns while p99.9 increased from 4,645 to 4,717 ns. UDP p99 increased from 5,142.5 to 5,222.5 ns while p99.9 fell from 12,498 to 11,506.5 ns. The final configuration changes two settings, so the difference cannot be attributed to either change alone. The measured closing runs lost 308,337 and 304,280 messages on UDP. AF_XDP delivered all 1,013,496 messages on each run. The scorer withheld both latency distributions for that workload.
+
+### Throughput and the remaining constraint
+
+Each rate covers all 268,744,780 messages. A pass requires delivery in warm-up and both measured trials, matching type counts, no gaps, successful timing checks on the measured runs and a clean end of session. Latency stamps are disabled. UDP RX has XDP detached and AF_XDP RX uses native zero-copy redirect. Read the [original](results/tor04/xdp-main.json), [tuned](results/tor04/xdp-tuned.json) and [upper grid](results/tor04/xdp-upper.json) results separately.
+
+| Sender and receiver configuration | Highest passing target, UDP RX | Highest passing target, AF_XDP RX | First rejected target |
+| --- | ---: | ---: | --- |
+| Socket TX, original RX | 12M/s | 12M/s | 14M/s, late send calls on both paths |
+| Zero-copy TX, original RX | 24M/s | 18M/s | AF_XDP RX lost messages at 20M/s. UDP RX passed the whole grid |
+| Zero-copy TX, tuned RX | 26M/s | 26M/s | 27M/s, late TX completion observations on both paths |
+
+The original sender grids overlap at 16, 18, 20, 22 and 24M/s. At 16M/s the socket sender exceeded 100 µs on 168,300–172,441 dispatches per measured run. Zero-copy TX had zero late dispatches and 3–14 late completion observations at the same target. The [lower grid](results/tor04/udp-lower.json) brackets the highest passing socket sender target. This is a sender comparison on the Toronto hosts. Dallas used different CPUs.
+
+At 26M/s both receivers delivered all records. The slowest completion-inclusive TX interval across both paths yielded 25,999,981.1 messages/s. The 1% gate permits 57,466 late observations among 5,746,639 data packets. The four measured runs recorded 57,290–57,341, with worst observed lateness of 2.742 ms rounded. At 27M/s the range was 69,066–69,232. All messages arrived but **all four measured trials failed pacing**. Both receiver limits are unknown.
+
+For context, 24M/s recorded 3,276–3,589 late observations and 25M/s recorded 45,321–45,365. The fastest passing point carries more timing distortion. Fixed-rate packing varies the packet rate as message lengths change. A full-day average cannot certify every deadline on a 10 GbE link. Isolating the sender, NIC and wire contributions at the next rate would require hardware timestamps or a faster link. We keep the original pacing criteria and publish the failures.

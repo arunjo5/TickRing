@@ -33,6 +33,18 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
     print("ready", flush=True)
     assert peer.recv(100) == b"pass"
 """
+CAPTURE = """
+import select, socket, sys
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
+    peer.bind((sys.argv[1], 18000))
+    peer.settimeout(6)
+    print("ready", flush=True)
+    for _ in range(6):
+        packet, origin = peer.recvfrom(65535)
+        assert origin == ('192.0.2.1', 17000), origin
+        print(packet.hex())
+    assert not select.select([peer], [], [], 0.1)[0], "unexpected extra datagram"
+"""
 
 
 def send(port, packets, *, raw=False):
@@ -58,15 +70,24 @@ def overflow_queue(proc, packets):
 
 @contextmanager
 def started(command, ready):
-    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
-        try:
-            assert select.select([proc.stdout], [], [], 5)[0], "startup timed out"
-            line = proc.stdout.readline().strip()
-            assert line == ready, (command, line)
-            yield proc
-        finally:
-            if proc.poll() is None:
-                proc.kill()
+    # Successive fixtures reuse our private veth. Linux can release the old
+    # XSK pool on a deferred worker after the process and its XDP link exit.
+    for attempt in range(5):
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
+            try:
+                assert select.select([proc.stdout], [], [], 5)[0], "startup timed out"
+                line = proc.stdout.readline().strip()
+                if (line == "xdp-recv: bind AF_XDP copy: Device or resource busy" and attempt < 4
+                        and proc.wait(timeout=1) > 0 and not attached()):
+                    print("waiting for test veth queue release", file=sys.stderr)
+                    time.sleep(0.05)
+                    continue
+                assert line == ready, (command, line)
+                yield proc
+                return
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
 
 
 def attached():
@@ -120,7 +141,8 @@ def check(binary, packets, *options, expected=3, timeout_ms=5000, reject=False,
         counters.setdefault("stamp_collisions", 0)
         if "--udp" not in options:
             ring = int(options[options.index("--ring-size") + 1]) if "--ring-size" in options else 16384
-            counters.update(bind_mode="copy", umem_bytes=(ring + 64) * 4096, rx_dropped=0, rx_invalid_descs=0,
+            counters.update(bind_mode="copy", rx_wakeup="explicit", umem_bytes=(ring + 64) * 4096,
+                            rx_dropped=0, rx_invalid_descs=0,
                             rx_ring_full=0, rx_fill_ring_empty_descs=0)
             counters.setdefault("checksum_errors", 0)
     else:
@@ -172,6 +194,91 @@ def test_device_link(build, reference):
     assert proc.returncode == 1 and "xdp_other_queue 4" in out and "p50_ns" not in out, out
     assert any(row.startswith("xdp_last_other_queue_cpu_") and row.endswith(" 0")
                for row in out.splitlines()), out
+
+
+def test_xdp_sender(build, reference):
+    net = ["ip", "netns", "exec", TX]
+    subprocess.run([*net, "ping", "-I", "feed", "-c", "1", "-W", "1", ADDRESS],
+                   check=True, stdout=subprocess.DEVNULL, timeout=4)
+    command = [*net, build / "xdp-replay", reference, ADDRESS, "18000", "--device", "feed",
+               "--interface", "192.0.2.1", "--source-port", "17000"]
+    copy = [*command, "--bind", "copy", "--queue", "0"]
+
+    def check_tx(out, packets):
+        fields = dict(line.split() for line in out.splitlines() if len(line.split()) == 2)
+        frames = packets + int(fields["heartbeats"]) + 3
+        assert {"tx_backend af_xdp", "tx_queue 0", "tx_bind_mode copy", "tx_outstanding 0",
+                f"tx_submitted {frames}", f"tx_completed {frames}", "tx_invalid_descs 0",
+                f"data_packets {packets}", f"sender_lateness_samples {packets}", "end_markers 3",
+                f"tx_completion_lateness_samples {packets}"
+                } <= set(out.splitlines()), out
+        assert int(fields["tx_data_drain_ns"]) >= 0, out
+        return frames
+
+    # First two records of 12302019, an event and an odd-length directory block.
+    # At 220x speed the 282 s gap crosses exactly one heartbeat deadline.
+    event = bytes.fromhex("000c53000000000a11ea0e8c434f")
+    directory = bytes.fromhex("002752000100000a53a288705841202020202020204e20000000644e435a20504e20314e000000004e")
+    reference.write_bytes(event + event + directory + directory)
+    # This veth has only queue 0 and cannot bind in forced zero-copy mode.
+    for mode, queue in [("copy", "1"), ("zero-copy", "0")]:
+        failed = subprocess.run([*command, "--queue", queue, "--bind", mode, "--wait-start", "--max"],
+                                input="", capture_output=True, text=True, timeout=4)
+        assert failed.returncode > 0 and failed.stderr and "prepared" not in failed.stdout, failed
+    header = struct.Struct("!10sQH")
+    session = b"NASDAQ0001"
+    end = header.pack(session, 3, 0xFFFF)
+    expected = [header.pack(session, 1, 1) + event, header.pack(session, 2, 0),
+                header.pack(session, 2, 1) + directory, end, end, end]
+    sliced = [*copy, "--session", session.decode(), "--offset", str(len(event)), "--limit", "2",
+              "--speed", "220", "--wait-start"]
+    # Start the independent UDP listener before cancelling. Any leaked data or
+    # control frame will appear in the exact wire comparison below.
+    with started(["ip", "netns", "exec", RX, sys.executable, "-c", CAPTURE, ADDRESS], "ready") as peer:
+        for cancel in ("", "abort\n"):
+            failed = subprocess.run(sliced, input=cancel, capture_output=True, text=True, timeout=4)
+            assert failed.returncode > 0 and failed.stdout == "prepared\n", failed
+        sent = subprocess.run(sliced, input="go\n", capture_output=True, text=True, timeout=5, check=True)
+        assert check_tx(sent.stdout, 2) == len(expected)
+        peer.wait(timeout=5)
+        lines = peer.stdout.read().splitlines()
+        assert peer.returncode == 0 and lines == [packet.hex() for packet in expected], lines
+
+    # One unique Delete per datagram. A non-divisor batch and partial tail
+    # force repeated ring wrap and frame recycling through the completion queue.
+    count = 3 * 4096 + 17
+    records = b"".join(struct.pack("!HcHH6sQ", 19, b"D", 1, i, i.to_bytes(6, "big"), i + 1)
+                       for i in range(count))
+    reference.write_bytes(records)
+    rx = ["ip", "netns", "exec", RX, build / "xdp-recv", "listen", ADDRESS, "18000",
+          "--queue", "0", "--xdp-mode", "native", "--bind", "copy", "--expect", str(count),
+          "--verify", reference, "--timeout-ms", "4000"]
+    with started(rx, "ready 18000") as proc:
+        assert attached()["mode"] == 1
+        out = subprocess.check_output([*copy, "--payload", "41", "--batch", "37", "--rate", "25000"],
+                                      text=True, timeout=6)
+        frames = check_tx(out, count)
+        proc.wait(timeout=6)
+        received = proc.stdout.read()
+    assert proc.returncode == 0 and not attached(), received
+    assert {"bind_mode copy", "xdp_action redirect", f"xdp_matched {frames}", "checksum_errors 0",
+            f"matched_prefix_bytes {len(records)}", f"reference_messages {count}", f"messages {count}",
+            f"data_packets {count}", "missing 0", "duplicates 0", "end_markers 3"
+            } <= set(received.splitlines()), received
+    # The same flow through XDP_PASS supplies one entry timestamp per
+    # packet. Only the planned bins are deterministic under VM scheduling.
+    ingress = ["ip", "netns", "exec", RX, build / "xdp-recv", "listen", ADDRESS, "18000",
+               "--udp", "--arrival-bins", "25000", "--expect", str(count), "--timeout-ms", "4000"]
+    with started(ingress, "ready 18000") as proc:
+        out = subprocess.check_output([*copy, "--payload", "41", "--rate", "25000"], text=True, timeout=6)
+        check_tx(out, count)
+        received, _ = proc.communicate(timeout=6)
+    assert proc.returncode == 0 and not attached(), received
+    assert "unscored_profile ingress" in received and "p50_ns" not in received, received
+    bins = [list(map(int, line.split()[1:])) for line in received.splitlines() if line.startswith("ingress_bin_ms ")]
+    assert sum(actual for _, _, actual in bins) == count
+    assert {i: n for i, n, _ in bins if n} == {i: min(25, count - 25*i) for i in range((count + 24)//25)}
+    print("xdp-replay passed wire, cancellation, bind mode, recycling and arrival checks")
 
 
 def test_transport(build):
@@ -291,10 +398,11 @@ def test(binary):
           first_decode_batch_messages=2, heartbeats=1)
     check(binary, complete, "--xdp-mode", "generic", "--wait", "block", "--ring-size", "64", **clean)
     # An impossible combination must not silently fall back to copy mode.
-    invalid = subprocess.run(["ip", "netns", "exec", RX, binary, "listen", ADDRESS, "18000",
-                              "--expect", "3", "--xdp-mode", "generic", "--bind", "zero-copy"],
-                             capture_output=True, text=True, timeout=4)
-    assert invalid.returncode > 0 and "ready " not in invalid.stdout and not attached()
+    for flags in (["--xdp-mode", "generic", "--bind", "zero-copy"],
+                  ["--bind", "copy", "--implicit-wakeup"], ["--udp", "--latency", "--implicit-wakeup"]):
+        invalid = subprocess.run(["ip", "netns", "exec", RX, binary, "listen", ADDRESS, "18000",
+                                  "--expect", "3", *flags], capture_output=True, text=True, timeout=4)
+        assert invalid.returncode > 0 and "ready " not in invalid.stdout and not attached()
     check(binary, [last, end], reject=True, gaps=1, missing=2)
     check(binary, [first[:-1], last, end], reject=True, malformed=1, missing=2)
     # The clock lookup still uses the original sequence (2) when only
@@ -334,4 +442,6 @@ if __name__ == "__main__":
         test_transport(build)
         with tempfile.TemporaryDirectory() as tmp:
             test_device_link(build, Path(tmp) / "link.itch")
+            if (build / "xdp-replay").is_file():
+                test_xdp_sender(build, Path(tmp) / "tx.itch")
             test_faults(build, Path(tmp) / "reference.itch")

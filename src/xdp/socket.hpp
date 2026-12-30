@@ -50,7 +50,10 @@ public:
         socket_cfg.rx_size = o.ring;
         socket_cfg.libxdp_flags = XSK_LIBXDP_FLAGS__INHIBIT_PROG_LOAD;
         socket_cfg.xdp_flags = o.mode();
-        socket_cfg.bind_flags = XDP_USE_NEED_WAKEUP | (o.zero_copy ? XDP_ZEROCOPY : XDP_COPY);
+        socket_cfg.bind_flags = o.zero_copy ? XDP_ZEROCOPY : XDP_COPY;
+        // On i40e with separate polling and IRQ cores, repeated poll(0)
+        // kicks cost more than letting the driver service the RX queue.
+        if (!o.implicit_wakeup) socket_cfg.bind_flags |= XDP_USE_NEED_WAKEUP;
         xsk_socket* socket = nullptr;
         check(xsk_socket__create(&socket, o.device, o.queue, pool, &rx_, nullptr, &socket_cfg),
               o.zero_copy ? "bind AF_XDP zero-copy" : "bind AF_XDP copy");

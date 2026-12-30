@@ -1,6 +1,7 @@
 #include "xdp/socket.hpp"
 #include "xdp/checksum.hpp"
 #include "udp/receive.hpp"
+#include "receive/ingress.hpp"
 
 namespace {
 
@@ -21,6 +22,20 @@ replay::Fd subscribe(const xdp::Options& o) {
     return replay::Fd(fd);
 }
 
+class Ingress : public feed::Ingress {
+    xdp::Stamps stamps_;
+
+public:
+    Ingress(unsigned rate, const xdp::Program& program) : feed::Ingress(rate), stamps_(program) {}
+    void begin_packet(std::uint64_t seq) { begin(seq, stamps_.take(seq)); }
+};
+
+bool pass(const xdp::Options& o, const xdp::Program& program, auto& sink) {
+    const auto link = program.attach(o);
+    const auto audit = [&](const auto& handler) { return program.finish(link, o, handler); };
+    return udp::run(o, sink, audit, static_cast<int>(o.index));
+}
+
 bool receive(const xdp::Options& o, const xdp::Program& program, auto& sink) {
     xdp::Socket socket(o);
     const auto membership = subscribe(o);
@@ -35,6 +50,7 @@ bool receive(const xdp::Options& o, const xdp::Program& program, auto& sink) {
     replay::checked(::getrusage(RUSAGE_SELF, &before), "getrusage");
     std::cout << "ready " << ntohs(o.endpoint.sin_port) << "\nbind_mode "
               << (o.zero_copy ? "zero-copy" : "copy") << "\nring_size " << o.ring
+              << "\nrx_wakeup " << (o.implicit_wakeup ? "implicit" : "explicit")
               << "\nrx_device " << o.device << std::endl;
     auto expiry = Clock::now() + timeout;
     for (;;) {
@@ -93,13 +109,13 @@ bool receive(const xdp::Options& o, const xdp::Program& program, auto& sink) {
 int main(int argc, char** argv) try {
     const auto o = xdp::options(argc, argv);
     const xdp::Program program(o);
+    if (o.ingress) {
+        Ingress sink(o.ingress_rate, program);
+        return pass(o, program, sink) ? 0 : 1;
+    }
     if (o.latency) {
         xdp::Latency sink(o.expected, program);
-        if (o.pass) {
-            const auto link = program.attach(o);
-            const auto audit = [&](const auto& handler) { return program.finish(link, o, handler); };
-            return udp::run(o, sink, audit, static_cast<int>(o.index)) ? 0 : 1;
-        }
+        if (o.pass) return pass(o, program, sink) ? 0 : 1;
         return receive(o, program, sink) ? 0 : 1;
     }
     if (o.verify) {

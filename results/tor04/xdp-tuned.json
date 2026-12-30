@@ -1,0 +1,128 @@
+{
+  "latency_ns": {
+    "open": {
+      "udp": {
+        "p50_ns": 5875.5,
+        "p99_ns": 11742.5,
+        "p999_ns": 26672.5
+      },
+      "xdp": {
+        "p50_ns": 1123.0,
+        "p99_ns": 3472.5,
+        "p999_ns": 4701.5
+      }
+    },
+    "close": null,
+    "paced": {
+      "udp": {
+        "p50_ns": 3309.0,
+        "p99_ns": 5222.5,
+        "p999_ns": 11506.5
+      },
+      "xdp": {
+        "p50_ns": 1785.0,
+        "p99_ns": 2760.5,
+        "p999_ns": 4717.0
+      }
+    }
+  },
+  "rates": {
+    "16000000": {
+      "udp": true,
+      "xdp": true
+    },
+    "18000000": {
+      "udp": true,
+      "xdp": true
+    },
+    "20000000": {
+      "udp": true,
+      "xdp": true
+    },
+    "22000000": {
+      "udp": true,
+      "xdp": true
+    },
+    "24000000": {
+      "udp": true,
+      "xdp": true
+    },
+    "25000000": {
+      "udp": true,
+      "xdp": true
+    }
+  },
+  "highest_tested_pass": {
+    "udp": {
+      "target_mps": 25000000,
+      "min_sent_mps": 24999998.681369808,
+      "min_rx_active_mps": 25000151.557411212,
+      "min_tx_completed_mps": 24999983.56015661
+    },
+    "xdp": {
+      "target_mps": 25000000,
+      "min_sent_mps": 24999998.630206026,
+      "min_rx_active_mps": 25000168.695135172,
+      "min_tx_completed_mps": 24999985.455539916
+    }
+  },
+  "issues": {
+    "close": {
+      "udp": [
+        "XDP mode or ingress count",
+        "decoded count",
+        "gaps",
+        "incomplete delivery",
+        "missing",
+        "replay failed",
+        "undelivered"
+      ]
+    }
+  },
+  "tails_withheld": {},
+  "environment": {
+    "cpu": "Intel(R) Xeon(R) Silver 4210 CPU @ 2.20GHz",
+    "cpu_count": 40,
+    "kernel": "6.8.0-163-generic",
+    "machine": "x86_64",
+    "nic": "eth0 (i40e)",
+    "xdp": "native, queue 0, zero-copy, detached for UDP throughput",
+    "clock": "XDP entry to post-decode CLOCK_MONOTONIC",
+    "platform": "physical link",
+    "throughput": "independent TX dispatch and RX first-to-last batch intervals",
+    "payload": 1472,
+    "tx_checksum": "software",
+    "sender": {
+      "binary": "xdp-replay",
+      "backend": "af_xdp",
+      "bind": "zero-copy",
+      "queue": 0,
+      "dispatch": "TX publication and kick, no wire timestamp",
+      "completion": "TX completion ring through last data frame, before end markers"
+    },
+    "rx_wakeup": "implicit",
+    "tx": {
+      "cpu": "Intel(R) Xeon(R) Silver 4210 CPU @ 2.20GHz",
+      "cpu_id": 6,
+      "kernel": "6.8.0-163-generic",
+      "driver": "i40e",
+      "pci_id": "8086:1589",
+      "mtu": 1500,
+      "speed_mbps": 10000,
+      "virtualization": "none"
+    },
+    "rx": {
+      "cpu": "Intel(R) Xeon(R) Silver 4210 CPU @ 2.20GHz",
+      "cpu_id": 6,
+      "kernel": "6.8.0-163-generic",
+      "driver": "i40e",
+      "pci_id": "8086:1589",
+      "mtu": 1500,
+      "speed_mbps": 10000,
+      "virtualization": "none"
+    }
+  },
+  "fixed_rate_messages": 268744780,
+  "latency_rate_mps": 5000000,
+  "rounds_per_path": 2
+}

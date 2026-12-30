@@ -90,9 +90,9 @@ private:
 // the socket queue lock orders both BPF stores before this read. The BPF
 // stores are not themselves a release operation. Reuse is permitted only
 // after this reader releases ns and the producer observes the empty slot.
-class Latency : public udp::TimedDecode<CLOCK_MONOTONIC> {
+class Stamps {
 public:
-    Latency(std::size_t count, const Program& program) : TimedDecode(count) {
+    explicit Stamps(const Program& program) {
         void* data = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED,
                             program.fd("stamps"), 0);
         if (data == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "map timestamps");
@@ -101,20 +101,29 @@ public:
         std::memset(data, 0, size);
         slots_ = static_cast<feed_stamp*>(data);
     }
-    ~Latency() { ::munmap(slots_, size); }
-    Latency(const Latency&) = delete;
-    Latency& operator=(const Latency&) = delete;
+    ~Stamps() { ::munmap(slots_, size); }
+    Stamps(const Stamps&) = delete;
+    Stamps& operator=(const Stamps&) = delete;
 
-    void begin_packet(std::uint64_t sequence) {
+    std::uint64_t take(std::uint64_t sequence) {
         auto& stamp = slots_[sequence & (FEED_STAMPS - 1)];
         const auto ns = __atomic_load_n(&stamp.ns, __ATOMIC_ACQUIRE);
-        arrival_ns = stamp.sequence == sequence ? ns : 0;
+        const auto arrival = stamp.sequence == sequence ? ns : 0;
         __atomic_store_n(&stamp.ns, 0, __ATOMIC_RELEASE);
+        return arrival;
     }
 
 private:
     static constexpr std::size_t size = sizeof(feed_stamp) * FEED_STAMPS;
     feed_stamp* slots_;
+};
+
+class Latency : public udp::TimedDecode<CLOCK_MONOTONIC> {
+    Stamps stamps_;
+
+public:
+    Latency(std::size_t count, const Program& program) : TimedDecode(count), stamps_(program) {}
+    void begin_packet(std::uint64_t sequence) { arrival_ns = stamps_.take(sequence); }
 };
 
 }  // namespace xdp
